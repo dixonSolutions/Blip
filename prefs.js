@@ -43,12 +43,9 @@ export default class BlipPreferences extends ExtensionPreferences {
 
         const effects = new Adw.PreferencesGroup({title: 'Effects'});
         page.add(effects);
-        const sounds = new Adw.SwitchRow({title: 'Sounds', subtitle: 'Shatter, foam, beep and shutter, in time with each effect'});
+        const sounds = new Adw.SwitchRow({title: 'Sounds', subtitle: 'Glass shattering, foam dropping, shutter clicks and soft beeps'});
         settings.bind('sounds', sounds, 'active', Gio.SettingsBindFlags.DEFAULT);
         effects.add(sounds);
-        effects.add(this._choice('Stickiness', 'stick-mode', ['ultra', 'light', 'surface'],
-            ['Over everything', 'Above windows', 'On the wallpaper'],
-            'Dead pixels always stay over everything'));
 
         const blip = new Adw.PreferencesGroup({title: 'Blip'});
         page.add(blip);
@@ -65,6 +62,9 @@ export default class BlipPreferences extends ExtensionPreferences {
         blip.add(tint);
         blip.add(color);
         blip.add(this._spin('Rounded corners', 'corner-radius', 0, 80));
+        blip.add(this._choice('Stickiness', 'stick-mode', ['ultra', 'light', 'surface'],
+            ['Over everything', 'Above windows', 'On the wallpaper'],
+            'Cracks, flashes and dead pixels always stay over everything'));
 
         const clicks = new Adw.PreferencesGroup({title: 'Clicks'});
         page.add(clicks);

@@ -7,16 +7,17 @@ Blip is a GNOME Shell extension that puts fake screen damage on your desktop: a 
 | Effect | Shortcut | Sound |
 | --- | --- | --- |
 | **Blip**: a dark glass or solid color block that hides the pointer while it is over it | **Super+Alt+B** | foam dropping, landing as the blip lands |
-| **Screen crack**: shattered glass spreading from the impact | **Super+Alt+C** | glass shattering, cracks spread with it |
-| **Paparazzi**: camera flashes going off, then again every few seconds | **Super+Alt+P** | a shutter click on every flash |
+| **Screen crack**: the whole screen shatters from where the pointer is, cracks running to the edges | **Super+Alt+C** | glass shattering, cracks spread with it |
+| **Paparazzi**: camera flashes going off across the screen, then again every few seconds | **Super+Alt+P** | a shutter click on every flash |
 | **Dead pixels**: three stuck pixels in random places | **Super+Alt+D** | a soft beep as each one appears |
 
-- Blips, cracks and paparazzi open in placement mode: hold the middle to drag, drag an edge or corner to resize, then press **Enter** or **Ready**. **Escape** discards it.
-- Double-click an effect to remove it (a soft poof). Triple-click it to move or resize it again. Dead pixels can be clicked too: a few pixels of slack around each one make them easy to hit.
+- Cracks and paparazzi cover the whole monitor with no background, and clicks go straight through them, so you can keep working on a "broken" screen.
+- A blip opens in placement mode: hold the middle to drag, drag an edge or corner to resize, then press **Enter** or **Ready**. **Escape** discards it.
+- Double-click a blip or dead pixel to remove it (a soft poof); triple-click it to move it again. Dead pixels have a few pixels of slack around them so they are easy to hit.
 - **Super+Alt+Backspace** removes the effect under the pointer, **Super+Alt+Enter** moves it, and **Super+Alt+Delete** removes everything.
 - The top bar menu adds any effect, removes all, changes the latest blip's color and tint, sets stickiness, and turns sounds on or off.
 
-Dead pixels always stay over everything: fullscreen apps and video, the overview, menus and every workspace. The other effects follow **Stickiness**:
+Cracks, paparazzi and dead pixels always stay over everything: fullscreen apps and video, the overview, menus and every workspace. Blips follow **Stickiness**:
 
 - **Over everything** (default): like dead pixels.
 - **Above windows**: above windows on every workspace, below Shell menus, hidden behind fullscreen apps.
@@ -30,7 +31,7 @@ Sounds are on by default; turn them off in the top bar menu or in settings. The 
 
 ## Settings
 
-Shortcuts come first: click a shortcut and press the new keys. A reset button appears next to changed shortcuts, and **Turn off** disables one. Shortcuts that clash with another Blip shortcut, or that are a plain typing key, are refused with a message. Below that are **Sounds** and **Stickiness**, the blip style (dark glass darkness or solid color, rounded corners), and click gestures. Rarely needed options sit under **Advanced**.
+Shortcuts come first: click a shortcut and press the new keys. A reset button appears next to changed shortcuts, and **Turn off** disables one. Shortcuts that clash with another Blip shortcut, or that are a plain typing key, are refused with a message. Below that are **Sounds**, the blip style (dark glass darkness or solid color, rounded corners, stickiness), and click gestures. Rarely needed options sit under **Advanced**.
 
 ## Install
 

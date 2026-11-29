@@ -23,6 +23,8 @@ const PIXEL_SIZE = 3;
 const PIXEL_REACH = 10;
 const PIXEL_BATCH = 3;
 const PIXEL_STAGGER = 160;
+// Cracks and flashes cover the whole monitor, let clicks through and stay over everything.
+const SCREEN_EFFECTS = new Set(['crack', 'paparazzi']);
 const PIXEL_COLORS = ['#000000ff', '#000000ff', '#000000ff', '#ffffffff', '#ff1a1aff', '#19ff3cff', '#2a5bffff'];
 
 // These follow the bundled sounds (tools/make-sounds.py): the blip lands on the foam thud,
@@ -78,60 +80,92 @@ function seededRandom(seed) {
     };
 }
 
-// A crack pattern in units of the blip's diagonal, relative to the impact point.
-// Each point carries its distance from the impact along the crack so the pattern can spread.
+// A crack pattern in units of the screen diagonal, relative to the impact point.
+// Lines carry each point's distance from the impact along the crack, so the pattern can spread;
+// facets are the slightly differently lit pieces of glass between the cracks.
 function generateCrack(seed) {
     const rand = seededRandom(seed);
-    const crack = {ix: 0.3 + rand() * 0.4, iy: 0.3 + rand() * 0.4, lines: [], maxD: 0};
+    const crack = {lines: [], facets: [], chips: [], glints: [], maxD: 0};
     const push = (pts, width) => {
         crack.lines.push({pts, width});
         crack.maxD = Math.max(crack.maxD, pts.at(-1)[2]);
     };
+    // A crack wanders a little but keeps its heading, and forks now and then.
     const grow = (x, y, angle, d, length, width, depth) => {
         const pts = [[x, y, d]];
-        let travelled = 0;
+        let travelled = 0, heading = angle;
         while (travelled < length) {
-            const step = 0.012 + rand() * 0.026;
-            angle += (rand() - 0.5) * 0.32;
-            x += Math.cos(angle) * step;
-            y += Math.sin(angle) * step;
+            const step = 0.004 + rand() * 0.01 + travelled * 0.012;
+            // Glass cracks run almost straight, with small sharp kinks.
+            heading += (rand() - 0.5) * 0.08 + (angle - heading) * 0.15 + (rand() < 0.08 ? (rand() - 0.5) * 0.7 : 0);
+            x += Math.cos(heading) * step;
+            y += Math.sin(heading) * step;
             travelled += step;
             pts.push([x, y, d + travelled]);
-            if (depth < 2 && travelled > 0.05 && rand() < 0.14) {
-                grow(x, y, angle + (rand() < 0.5 ? -1 : 1) * (0.35 + rand() * 0.55), d + travelled,
-                    (length - travelled) * (0.25 + rand() * 0.4), width * 0.6, depth + 1);
+            if (depth < 2 && travelled > 0.03 && rand() < (depth ? 0.012 : 0.03)) {
+                grow(x, y, heading + (rand() < 0.5 ? -1 : 1) * (0.25 + rand() * 0.55), d + travelled,
+                    (length - travelled) * (0.25 + rand() * 0.6), width * 0.7, depth + 1);
             }
+            if (rand() < 0.01)
+                crack.glints.push({x, y, d: d + travelled, r: 0.0015 + rand() * 0.003});
         }
         push(pts, width);
         return pts;
     };
-    const count = 9 + Math.floor(rand() * 6);
+    const count = 14 + Math.floor(rand() * 8);
     const radials = [];
     for (let i = 0; i < count; i++) {
-        const angle = (i / count) * Math.PI * 2 + (rand() - 0.5) * (Math.PI * 2 / count) * 0.7;
-        radials.push(grow(0, 0, angle, 0, 0.3 + rand() * 0.55, 1.5, 0));
+        const angle = (i / count) * Math.PI * 2 + (rand() - 0.5) * (Math.PI * 2 / count) * 0.8;
+        const long = rand() < 0.72;
+        const r0 = rand() * 0.005;
+        radials.push(grow(Math.cos(angle) * r0, Math.sin(angle) * r0, angle, r0, long ? 0.9 + rand() * 0.5 : 0.06 + rand() * 0.3, long ? 1.6 : 1.1, 0));
     }
-    // Concentric rings join neighbouring radial cracks, bowing outwards.
+    // A spider web of ring cracks around the impact joins neighbouring radial cracks with near-straight chords.
     const at = (pts, r) => pts.find(([px, py]) => Math.hypot(px, py) >= r);
-    for (const ring of [0.035 + rand() * 0.02, 0.08 + rand() * 0.03, 0.15 + rand() * 0.05]) {
+    const rings = [0.011, 0.02, 0.032, 0.05, 0.075, 0.11, 0.155].map(r => r * (0.85 + rand() * 0.3));
+    const chords = rings.map(() => []);
+    rings.forEach((ring, k) => {
         for (let i = 0; i < count; i++) {
-            if (rand() > 0.7)
+            if (rand() > 0.97 - k * 0.1)
                 continue;
-            const a = at(radials[i], ring), b = at(radials[(i + 1) % count], ring * (0.9 + rand() * 0.2));
-            if (!a || !b)
+            const p = at(radials[i], ring), q = at(radials[(i + 1) % count], ring * (0.9 + rand() * 0.2));
+            if (!p || !q)
                 continue;
-            const mx = (a[0] + b[0]) / 2, my = (a[1] + b[1]) / 2, len = Math.hypot(mx, my) || 1;
-            const bow = ring * (0.06 + rand() * 0.08);
-            const d = Math.max(a[2], b[2]);
-            push([[a[0], a[1], d], [mx + mx / len * bow, my + my / len * bow, d + ring * 0.3],
-                [b[0], b[1], d + ring * 0.6]], 0.9);
+            const pts = [[p[0], p[1], p[2]]];
+            const parts = 2 + Math.floor(rand() * 3);
+            const span = Math.hypot(q[0] - p[0], q[1] - p[1]);
+            for (let j = 1; j < parts; j++) {
+                const t = j / parts, jitter = (rand() - 0.5) * span * 0.08;
+                const x = p[0] + (q[0] - p[0]) * t, y = p[1] + (q[1] - p[1]) * t, len = Math.hypot(x, y) || 1;
+                pts.push([x + x / len * jitter, y + y / len * jitter, p[2] + span * t]);
+            }
+            pts.push([q[0], q[1], p[2] + span]);
+            push(pts, 0.8 + (1 - k / rings.length) * 0.4);
+            chords[k][i] = [p, q];
+        }
+    });
+    // Each piece of glass catches the light a little differently.
+    const shade = (pts, d, bright) => crack.facets.push({pts, d, rgba: rand() < (bright ? 0.85 : 0.55)
+        ? [1, 1, 1, bright ? 0.05 + rand() * 0.1 : 0.01 + rand() * 0.035]
+        : [0, 0, 0, 0.015 + rand() * 0.035]});
+    for (let i = 0; i < count; i++) {
+        if (chords[0][i])
+            shade([[0, 0], chords[0][i][0], chords[0][i][1]], rings[0], true);
+        for (let k = 0; k + 1 < rings.length; k++) {
+            const inner = chords[k][i], outer = chords[k + 1][i];
+            if (inner && outer && rand() < 0.8)
+                shade([inner[0], inner[1], outer[1], outer[0]], rings[k + 1], k < 2);
         }
     }
-    // The shattered centre: short splinters around the impact.
-    for (let i = 0; i < 18; i++) {
-        const r = rand() * 0.022, a = rand() * Math.PI * 2, b = rand() * Math.PI * 2, l = 0.006 + rand() * 0.014;
-        const x = Math.cos(a) * r, y = Math.sin(a) * r;
-        push([[x, y, r], [x + Math.cos(b) * l, y + Math.sin(b) * l, r + l]], 0.7);
+    // Crushed glass right at the impact.
+    for (let i = 0; i < 70; i++) {
+        const r = rand() ** 1.5 * 0.013, angle = rand() * Math.PI * 2, x = Math.cos(angle) * r, y = Math.sin(angle) * r;
+        const pts = [];
+        for (let j = 0; j < 3; j++) {
+            const spin = angle + rand() * Math.PI * 2, reach = 0.0015 + rand() * 0.004;
+            pts.push([x + Math.cos(spin) * reach, y + Math.sin(spin) * reach]);
+        }
+        crack.chips.push({pts, d: r, alpha: 0.15 + rand() * 0.45});
     }
     return crack;
 }
@@ -388,7 +422,7 @@ export default class BlipExtension extends Extension {
         for (const {id, key} of EFFECTS)
             bind(key, () => this._addEffect(id));
         bind('remove-shortcut', () => this._withPointerBlip(blip => this._removeBlip(blip)));
-        bind('configure-shortcut', () => this._withPointerBlip(blip => this._configureBlip(blip)));
+        bind('configure-shortcut', () => this._withPointerBlip(blip => this._configureBlip(blip), false));
         bind('clear-shortcut', () => this._removeAll());
     }
 
@@ -437,7 +471,6 @@ export default class BlipExtension extends Extension {
         custom.connect('activate', () => this.openPreferences());
         this._colorMenu.menu.addMenuItem(custom);
         menu.addMenuItem(this._colorMenu);
-        menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         this._stickMenu = new PopupMenu.PopupSubMenuMenuItem('Stickiness');
         this._stickItems = new Map();
         for (const [id, label] of STICK_MODES) {
@@ -447,6 +480,7 @@ export default class BlipExtension extends Extension {
             this._stickItems.set(id, item);
         }
         menu.addMenuItem(this._stickMenu);
+        menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         this._soundItem = new PopupMenu.PopupSwitchMenuItem('Sounds', this._settings.get_boolean('sounds'));
         this._soundItem.connect('toggled', (_item, enabled) => this._settings.set_boolean('sounds', enabled));
         menu.addMenuItem(this._soundItem);
@@ -577,16 +611,15 @@ export default class BlipExtension extends Extension {
     _addEffect(effect) {
         if (effect === 'pixels')
             return this._addPixels();
+        if (SCREEN_EFFECTS.has(effect))
+            return this._addScreenEffect(effect);
         const [x, y, width, height] = this._newGeometry(effect);
         const blip = this._createBlip(this._newData(effect, {x, y, width, height}));
         blip.isNew = true;
         this._blips.push(blip);
         this._syncUnredirect();
-        // Hold the art back until its sound starts, then run the entrance in step with it.
-        if (effect === 'blip')
-            blip.body.opacity = 0;
-        else
-            blip.art.visible = false;
+        // Hold the blip back until its sound starts, then drop it in step with it.
+        blip.body.opacity = 0;
         this._configureBlip(blip);
         this._updateIndicator();
         if (!this._blips.includes(blip))
@@ -594,13 +627,35 @@ export default class BlipExtension extends Extension {
         this._playSound(EFFECTS.find(e => e.id === effect).sound, () => {
             if (!this._blips.includes(blip))
                 return;
-            if (effect === 'blip')
-                this._dropIn(blip);
-            else if (effect === 'crack')
+            this._dropIn(blip);
+        });
+        return blip;
+    }
+
+    _addScreenEffect(effect) {
+        const monitor = Main.layoutManager.currentMonitor ?? Main.layoutManager.primaryMonitor;
+        const [px, py] = global.get_pointer();
+        const data = this._newData(effect, {x: monitor.x, y: monitor.y, width: monitor.width, height: monitor.height});
+        // The glass breaks where the pointer is.
+        data.ix = Math.max(0.04, Math.min(0.96, (px - monitor.x) / monitor.width));
+        data.iy = Math.max(0.04, Math.min(0.96, (py - monitor.y) / monitor.height));
+        const blip = this._createBlip(data);
+        blip.art.visible = false;
+        this._blips.push(blip);
+        this._syncUnredirect();
+        this._save();
+        this._updateIndicator();
+        this._playSound(EFFECTS.find(e => e.id === effect).sound, () => {
+            if (!this._blips.includes(blip))
+                return;
+            if (effect === 'crack')
                 this._spreadCrack(blip);
             else
                 this._startBurst(blip);
         });
+        const remove = this._settings.get_strv('remove-shortcut')[0];
+        this._showHint(`${effect === 'crack' ? 'Screen cracked' : 'Paparazzi added'} · ` +
+            (remove ? `${accelLabel(remove)} removes it` : 'Remove it from the top bar menu'));
         return blip;
     }
 
@@ -695,7 +750,7 @@ export default class BlipExtension extends Extension {
         this._runTimeline(blip, PAPARAZZI_FLASHES.at(-1) + FLASH_RISE + FLASH_FADE * 4, elapsed => {
             const now = GLib.get_monotonic_time() / 1000;
             while (next < PAPARAZZI_FLASHES.length && PAPARAZZI_FLASHES[next] <= elapsed) {
-                blip.flashes.push({x: 0.08 + Math.random() * 0.84, y: 0.12 + Math.random() * 0.8,
+                blip.flashes.push({x: 0.04 + Math.random() * 0.92, y: 0.08 + Math.random() * 0.88,
                     size: 0.6 + Math.random() * 0.6, start: now - (elapsed - PAPARAZZI_FLASHES[next])});
                 next++;
             }
@@ -724,17 +779,8 @@ export default class BlipExtension extends Extension {
     _newGeometry(effect) {
         const monitor = Main.layoutManager.currentMonitor ?? Main.layoutManager.primaryMonitor;
         const {width: screenWidth, height: screenHeight} = monitor;
-        let width, height;
-        if (effect === 'crack') {
-            width = Math.round(screenWidth * 0.42);
-            height = Math.round(screenHeight * 0.5);
-        } else if (effect === 'paparazzi') {
-            width = Math.round(screenWidth * 0.5);
-            height = Math.round(screenHeight * 0.45);
-        } else {
-            width = this._settings.get_int('default-width');
-            height = this._settings.get_int('default-height');
-        }
+        let width = this._settings.get_int('default-width');
+        let height = this._settings.get_int('default-height');
         width = Math.min(width, screenWidth);
         height = Math.min(height, screenHeight);
         let x = Math.floor((screenWidth - width) / 2);
@@ -764,6 +810,16 @@ export default class BlipExtension extends Extension {
         const monitors = Main.layoutManager.monitors;
         if (!monitors.length)
             return;
+        if (SCREEN_EFFECTS.has(data.effect)) {
+            // Stay on the monitor holding the impact point, covering all of it.
+            const cx = data.x + (data.ix ?? 0.5) * data.width, cy = data.y + (data.iy ?? 0.5) * data.height;
+            const monitor = monitors.find(m => cx >= m.x && cy >= m.y && cx < m.x + m.width && cy < m.y + m.height) ??
+                Main.layoutManager.primaryMonitor ?? monitors[0];
+            data.ix = Math.max(0.04, Math.min(0.96, (cx - monitor.x) / monitor.width));
+            data.iy = Math.max(0.04, Math.min(0.96, (cy - monitor.y) / monitor.height));
+            Object.assign(data, {x: monitor.x, y: monitor.y, width: monitor.width, height: monitor.height});
+            return;
+        }
         const min = data.effect === 'pixel' ? PIXEL_SIZE : MIN_SIZE;
         const overlap = monitor => Math.max(0, Math.min(data.x + data.width, monitor.x + monitor.width) - Math.max(data.x, monitor.x)) *
             Math.max(0, Math.min(data.y + data.height, monitor.y + monitor.height) - Math.max(data.y, monitor.y));
@@ -791,19 +847,20 @@ export default class BlipExtension extends Extension {
     _createBlip(data) {
         // The outer actor catches input, including a cursor-sized margin when partial cover counts as a click
         // and a wider one around dead pixels; the body inside it is what you see.
-        const actor = new St.Widget({reactive: true, can_focus: true});
+        const screen = SCREEN_EFFECTS.has(data.effect);
+        const actor = new St.Widget({reactive: !screen, can_focus: !screen});
         const body = new St.Widget({style_class: 'blip-overlay', layout_manager: new Clutter.BinLayout()});
         actor.add_child(body);
         const blip = {data, actor, body, clickCount: 0, clickTimer: 0, config: false, drag: null, grab: null,
             art: null, crack: null, crackProgress: 1, flashes: [], timeline: null, burstTimer: 0, revealTimer: 0};
-        if (data.effect === 'crack' || data.effect === 'paparazzi') {
+        if (screen) {
             blip.art = new St.DrawingArea({x_expand: true, y_expand: true});
             blip.art.connect('repaint', area => this._paint(blip, area));
             body.add_child(blip.art);
         }
         // Placement guides, shown only while the blip is being configured.
         blip.guides = [];
-        if (data.effect !== 'pixel') {
+        if (data.effect === 'blip') {
             blip.guides.push(new St.Label({
                 text: 'Hold the middle to drag · Drag edges to resize\nEnter or Ready to place · Esc to cancel',
                 style: 'color: white; background-color: rgba(0, 0, 0, 0.6); padding: 6px 10px; border-radius: 12px; text-align: center;',
@@ -861,42 +918,78 @@ export default class BlipExtension extends Extension {
         blip.crack ??= generateCrack(blip.data.seed);
         const {crack} = blip;
         const size = Math.hypot(width, height);
-        const ox = crack.ix * width, oy = crack.iy * height;
+        const ox = (blip.data.ix ?? 0.5) * width, oy = (blip.data.iy ?? 0.5) * height;
+        const X = x => ox + x * size, Y = y => oy + y * size;
         const limit = blip.crackProgress * crack.maxD;
-        const glow = new Cairo.RadialGradient(ox, oy, 0, ox, oy, size * 0.05);
-        glow.addColorStopRGBA(0, 1, 1, 1, 0.4 * blip.crackProgress);
-        glow.addColorStopRGBA(1, 1, 1, 1, 0);
-        cr.setSource(glow);
-        cr.arc(ox, oy, size * 0.05, 0, Math.PI * 2);
+        const polygon = pts => {
+            cr.moveTo(X(pts[0][0]), Y(pts[0][1]));
+            for (const [x, y] of pts.slice(1))
+                cr.lineTo(X(x), Y(y));
+            cr.closePath();
+        };
+        for (const {pts, d, rgba} of crack.facets) {
+            if (d > limit)
+                continue;
+            cr.setSourceRGBA(...rgba);
+            polygon(pts);
+            cr.fill();
+        }
+        // Frosted, crushed glass at the point of impact.
+        const frost = new Cairo.RadialGradient(ox, oy, 0, ox, oy, size * 0.012);
+        frost.addColorStopRGBA(0, 1, 1, 1, 0.55 * blip.crackProgress);
+        frost.addColorStopRGBA(0.35, 0.92, 0.95, 0.97, 0.25 * blip.crackProgress);
+        frost.addColorStopRGBA(1, 1, 1, 1, 0);
+        cr.setSource(frost);
+        cr.arc(ox, oy, size * 0.012, 0, Math.PI * 2);
         cr.fill();
+        for (const {pts, d, alpha} of crack.chips) {
+            if (d > limit)
+                continue;
+            cr.setSourceRGBA(1, 1, 1, alpha);
+            polygon(pts);
+            cr.fill();
+        }
         cr.setLineCap(Cairo.LineCap.ROUND);
         cr.setLineJoin(Cairo.LineJoin.ROUND);
-        // A dark shadow under a bright edge reads as cracked glass on light and dark content alike.
-        for (const [dx, rgba, scale] of [[0.8, [0, 0, 0, 0.55], 2.2], [0, [1, 1, 1, 0.92], 1]]) {
-            cr.setSourceRGBA(...rgba);
+        // Each crack is a dark fissure with a bright refracting edge, so it reads on light and dark content.
+        // Cracks thin out and fade the further they run from the impact.
+        for (const [dx, r, g, b, alpha, scale] of [[0.9, 0, 0, 0, 0.5, 2.1], [0, 1, 1, 1, 0.9, 1]]) {
             for (const {pts, width: lineWidth} of crack.lines) {
-                if (pts[0][2] > limit)
-                    continue;
-                cr.setLineWidth(Math.max(0.6, lineWidth * scale));
-                cr.moveTo(ox + pts[0][0] * size + dx, oy + pts[0][1] * size + dx);
-                for (let i = 1; i < pts.length; i++) {
-                    const [px, py, d] = pts[i];
-                    if (d > limit) {
-                        const [qx, qy, qd] = pts[i - 1];
-                        const t = (limit - qd) / (d - qd);
-                        cr.lineTo(ox + (qx + (px - qx) * t) * size + dx, oy + (qy + (py - qy) * t) * size + dx);
-                        break;
+                for (let start = 0; start + 1 < pts.length && pts[start][2] <= limit; start += 6) {
+                    const fade = Math.min(1, pts[start][2] / 0.9);
+                    cr.setSourceRGBA(r, g, b, alpha * (1 - 0.45 * fade));
+                    cr.setLineWidth(Math.max(0.5, lineWidth * scale * (1 - 0.55 * fade)));
+                    cr.moveTo(X(pts[start][0]) + dx, Y(pts[start][1]) + dx);
+                    for (let i = start + 1; i <= Math.min(start + 6, pts.length - 1); i++) {
+                        const [px, py, d] = pts[i];
+                        if (d > limit) {
+                            const [qx, qy, qd] = pts[i - 1];
+                            const t = (limit - qd) / (d - qd);
+                            cr.lineTo(X(qx + (px - qx) * t) + dx, Y(qy + (py - qy) * t) + dx);
+                            break;
+                        }
+                        cr.lineTo(X(px) + dx, Y(py) + dx);
                     }
-                    cr.lineTo(ox + px * size + dx, oy + py * size + dx);
+                    cr.stroke();
                 }
-                cr.stroke();
             }
+        }
+        // Where an edge catches the light.
+        for (const {x, y, d, r} of crack.glints) {
+            if (d > limit)
+                continue;
+            const glint = new Cairo.RadialGradient(X(x), Y(y), 0, X(x), Y(y), r * size);
+            glint.addColorStopRGBA(0, 1, 1, 1, 0.75);
+            glint.addColorStopRGBA(1, 1, 1, 1, 0);
+            cr.setSource(glint);
+            cr.arc(X(x), Y(y), r * size, 0, Math.PI * 2);
+            cr.fill();
         }
     }
 
     _paintFlashes(blip, cr, width, height) {
         const now = GLib.get_monotonic_time() / 1000;
-        const scale = Math.min(width, height) / 3;
+        const scale = Math.min(width, height) / 7;
         const lit = blip.flashes.map(flash => {
             const age = now - flash.start;
             const level = age < FLASH_RISE ? Math.max(0, age / FLASH_RISE) : Math.exp(-(age - FLASH_RISE) / FLASH_FADE);
@@ -905,7 +998,7 @@ export default class BlipExtension extends Extension {
         // Each flash lights up the whole scene for an instant.
         const wash = Math.max(0, ...lit.map(flash => flash.level));
         if (wash) {
-            cr.setSourceRGBA(1, 1, 1, 0.3 * wash * wash);
+            cr.setSourceRGBA(1, 1, 1, 0.22 * wash * wash);
             cr.paint();
         }
         for (const {x, y, size, level} of lit) {
@@ -942,7 +1035,7 @@ export default class BlipExtension extends Extension {
     _attachBlip(blip) {
         // Blips being placed float on top so they stay visible whatever their mode.
         // Dead pixels are part of the screen, so they are always over everything.
-        const layer = blip.config || blip.data.effect === 'pixel' ? 'ultra' : this._stickMode();
+        const layer = blip.config || blip.data.effect !== 'blip' ? 'ultra' : this._stickMode();
         if (blip.layer !== layer) {
             this._detachBlip(blip);
             blip.actor.visible = true;
@@ -1031,10 +1124,8 @@ export default class BlipExtension extends Extension {
             actor.set_style(blip.config
                 ? `background-color: rgba(255, 255, 255, 0.12); border: 1px solid rgba(255, 255, 255, 0.85); border-radius: ${PIXEL_REACH * 2}px;`
                 : null);
-        } else if (data.effect === 'crack') {
-            style = 'background-color: rgba(255, 255, 255, 0.02);';
-        } else if (data.effect === 'paparazzi') {
-            style = `background-color: rgba(8, 9, 12, 0.28); border-radius: ${radius}px;`;
+        } else if (SCREEN_EFFECTS.has(data.effect)) {
+            style = '';
         } else {
             // Ease the tint so most of the slider is spent on the dark end; the top is still solid black.
             const background = data.mode === 'color' ? cssColor(data.color) : `rgba(0, 0, 0, ${1 - (1 - data.tint) ** 2})`;
@@ -1487,18 +1578,21 @@ export default class BlipExtension extends Extension {
         this._syncMenu();
     }
 
-    _withPointerBlip(callback) {
+    _withPointerBlip(callback, screen = true) {
         const [x, y] = global.get_pointer();
-        const blip = this._blipAt(x, y);
+        const blip = this._blipAt(x, y, screen);
         if (blip) callback(blip);
     }
 
-    _blipAt(x, y) {
-        return this._blips.findLast(({data, actor}) => {
+    // Blips and dead pixels under the pointer win over the screen-wide cracks and flashes.
+    _blipAt(x, y, screen = true) {
+        const under = ({data, actor}) => {
             const reach = data.effect === 'pixel' ? PIXEL_REACH : 0;
             return actor.is_mapped() && x >= data.x - reach && y >= data.y - reach &&
                 x < data.x + data.width + reach && y < data.y + data.height + reach;
-        });
+        };
+        return this._blips.findLast(blip => !SCREEN_EFFECTS.has(blip.data.effect) && under(blip)) ??
+            (screen ? this._blips.findLast(blip => SCREEN_EFFECTS.has(blip.data.effect) && under(blip)) : undefined);
     }
 
     _updateIndicator() {

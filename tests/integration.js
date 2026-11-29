@@ -272,28 +272,35 @@ async function runTests() {
     check(startDelay < 200, `Opus sound starts playing promptly (${startDelay.toFixed(0)} ms)`);
     ext._sound.played = [];
 
+    const monitor = Main.layoutManager.primaryMonitor;
+    await move(monitor.x + 500, monitor.y + 380);
     await shortcut(Clutter.KEY_c);
     const crack = ext._blips.at(-1);
-    check(crack?.data.effect === 'crack' && crack.config, 'crack shortcut opens placement');
+    check(crack?.data.effect === 'crack' && !crack.config && crack.data.width === monitor.width &&
+        crack.data.height === monitor.height && saved().some(data => data.effect === 'crack'),
+    'crack covers the whole screen and is saved at once');
+    check(Math.abs(monitor.x + crack.data.ix * monitor.width - (monitor.x + 500)) < 2 &&
+        Math.abs(monitor.y + crack.data.iy * monitor.height - (monitor.y + 380)) < 2, 'glass breaks at the pointer');
+    check(crack.layer === 'ultra' && !crack.actor.reactive && !crack.body.style, 'crack has no background and stays over everything');
     await Scripting.sleep(500);
     check(ext._sound.played.includes('shatter') && crack.art.visible && crack.crackProgress === 1, 'crack spreads with the shatter sound');
-    await key(Clutter.KEY_Return);
-    check(!crack.config && saved().some(data => data.effect === 'crack'), 'crack placed and saved');
-    await move(crack.data.x + 60, crack.data.y + 60);
+    const picked = global.stage.get_actor_at_pos(Clutter.PickMode.REACTIVE, monitor.x + 700, monitor.y + 300);
+    check(!picked || !crack.actor.contains(picked), 'clicks go through the crack');
     check(!ext._pointerHidden, 'cursor stays visible over a crack');
     await shot('crack');
-    await click(2);
-    await Scripting.sleep(clickTimeout + 100);
-    check(!ext._blips.includes(crack) && ext._sound.played.at(-1) === 'poof', 'double-click removes crack with a poof');
+    await shortcut(Clutter.KEY_BackSpace);
+    await Scripting.sleep(100);
+    check(!ext._blips.includes(crack) && ext._sound.played.at(-1) === 'poof', 'remove shortcut removes the crack with a poof');
 
     await shortcut(Clutter.KEY_p);
     const paparazzi = ext._blips.at(-1);
-    check(paparazzi?.data.effect === 'paparazzi', 'paparazzi shortcut adds paparazzi');
+    check(paparazzi?.data.effect === 'paparazzi' && !paparazzi.config && paparazzi.data.width === monitor.width &&
+        !paparazzi.actor.reactive && paparazzi.layer === 'ultra' && !paparazzi.body.style,
+    'paparazzi covers the screen at once, with no background, over everything');
     await Scripting.sleep(230);
     check(ext._sound.played.includes('shutter') && paparazzi.timeline && paparazzi.flashes.length >= 2,
         `flashes fire with the shutter clicks (${paparazzi.flashes.length} so far)`);
     await shot('paparazzi');
-    await key(Clutter.KEY_Return);
     await Scripting.sleep(1600);
     check(!paparazzi.timeline && paparazzi.burstTimer > 0, 'burst ends and the next one is scheduled');
     ext._removeBlip(paparazzi);
@@ -323,6 +330,26 @@ async function runTests() {
     check(pixels.every(pixel => pixel.actor.is_mapped() && hit(pixel)) && ext._unredirectDisabled,
         'dead pixels visible and clickable over a fullscreen app');
     await shot('pixels');
+    // Cracks and flashes also stay over fullscreen apps and on every workspace.
+    await move(monitor.x + monitor.width / 2, monitor.y + monitor.height / 2);
+    await shortcut(Clutter.KEY_c);
+    const fullCrack = ext._blips.at(-1);
+    await shortcut(Clutter.KEY_p);
+    const fullFlash = ext._blips.at(-1);
+    await Scripting.sleep(400);
+    check(fullCrack.data.effect === 'crack' && fullFlash.data.effect === 'paparazzi' && fullCrack.actor.is_mapped() &&
+        fullFlash.actor.is_mapped() && fullCrack.crackProgress === 1, 'crack and flashes show over a fullscreen app');
+    await shot('crack-fullscreen');
+    const workspaces = global.workspace_manager;
+    const home = workspaces.get_active_workspace_index();
+    const away = workspaces.get_workspace_by_index(home + 1) ?? workspaces.append_new_workspace(false, global.get_current_time());
+    away.activate(global.get_current_time());
+    await Scripting.sleep(400);
+    check(fullCrack.actor.is_mapped() && fullFlash.actor.is_mapped(), 'crack and flashes stay on other workspaces');
+    workspaces.get_workspace_by_index(home).activate(global.get_current_time());
+    await Scripting.sleep(400);
+    ext._removeBlip(fullFlash);
+    ext._removeBlip(fullCrack);
     // Aim a few pixels off: the tiny pixel still takes the click.
     let pixel = pixels[0];
     await move(pixel.data.x + 7, pixel.data.y - 5);
