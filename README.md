@@ -4,12 +4,23 @@ Blip puts a dark, configurable screen overlay wherever you need a part of the de
 
 ## Use it
 
-- Press **Super+Alt+B** to add a centered glass blip. Press it again to add another.
-- Double-click a blip to remove it. Triple-click to enter configuration mode.
-- In configuration mode, drag inside the blip to move it and drag a corner to resize it. Press **Enter** to save or **Escape** to cancel.
+- Press **Super+Alt+B** to add a glass blip. It opens in placement mode: press and hold the middle to drag it, drag an edge or corner handle to resize it, and release to drop it. The cursor changes to show what a drag will do. Only **Enter** or the floating **Ready** button above the blip places it; **Escape** discards the new blip.
+- Double-click a blip to remove it. Triple-click to move or resize it again, using the same controls; **Escape** restores its previous position. By default a click only counts when the whole cursor is inside the blip; set **Clicks count when** to partial cover to also count clicks while the cursor only overlaps its edge.
+- The cursor disappears as soon as any part of it touches a blip.
+- A short reminder pops up, like the volume indicator, whenever a blip is added, placed or removed. It lists the click gestures and can be turned off or lengthened in settings.
 - Use **Super+Alt+Backspace** to remove the blip under the pointer, or **Super+Alt+Enter** to configure it.
-- Open the black square in the top bar to add or remove blips and change the latest blip's mode, color, or tint.
+- Open the Blip icon in the top bar to add or remove blips and change the latest blip's mode, color, tint or stickiness. **Show top bar icon** in settings can keep it always visible (default), show it only once a blip is placed, or hide it entirely; the shortcut works either way.
 - Open **Advanced settings…** to change shortcuts, click counts, default size and position, tray icon behavior, color, and rounded corners.
+
+## Stickiness
+
+Pick one mode for all blips from the top-bar menu or settings:
+
+- **Ultra stick** (default): over everything on every workspace, including fullscreen apps, the overview, menus and the top bar — like dead pixels.
+- **Light stick**: above windows on every workspace, but below Shell menus and hidden while a fullscreen app is shown.
+- **Surface stick**: on the wallpaper of the workspace where it was placed. Windows, including new ones, cover it, and other workspaces don't show it.
+
+New blips always float on top while you place them.
 
 The initial shortcut is configurable in Extension Settings. Blips are saved across Shell restarts. Placement choices are centered, copy the most recently created blip, cover the screen, or random. The tray icon can follow the first or latest blip.
 
