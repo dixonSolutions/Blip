@@ -19,7 +19,7 @@ SHELL_PID=""
 WINDOW_PID=""
 PIPEWIRE_PID=""
 WIREPLUMBER_PID=""
-RECORDING_STARTED=0
+RECORDER_PID=""
 
 mkdir -p -- "$OUTPUT_DIR"
 mkdir -p -- "$(dirname -- "$OUTPUT_FILE")"
@@ -42,20 +42,36 @@ notify_host() {
     fi
 }
 
+prepare_private_xdg() {
+    export XDG_RUNTIME_DIR="$WORK_DIR/runtime"
+    export XDG_DATA_HOME="$WORK_DIR/data"
+    export XDG_CONFIG_HOME="$WORK_DIR/config"
+    export XDG_CACHE_HOME="$WORK_DIR/cache"
+    export XDG_STATE_HOME="$WORK_DIR/state"
+    export XDG_DATA_DIRS="/usr/local/share:/usr/share"
+    export XDG_CURRENT_DESKTOP=GNOME
+    export XDG_SESSION_TYPE=wayland
+    export XDG_SESSION_DESKTOP=gnome
+    export PIPEWIRE_RUNTIME_DIR="$XDG_RUNTIME_DIR"
+    export GTK_A11Y=none
+    export NO_AT_BRIDGE=1
+    mkdir -p "$XDG_DATA_HOME/gnome-shell/extensions" "$XDG_DATA_HOME/glib-2.0/schemas" \
+        "$XDG_CONFIG_HOME/dconf" "$XDG_CACHE_HOME" "$XDG_STATE_HOME"
+}
+
 cleanup() {
     local result=$?
-    if (( RECORDING_STARTED )); then
-        gdbus call --session --dest org.gnome.Shell.Screencast \
-            --object-path /org/gnome/Shell/Screencast \
-            --method org.gnome.Shell.Screencast.StopScreencast >/dev/null 2>&1 || true
+    if [[ -n "$RECORDER_PID" ]]; then
+        kill -TERM "$RECORDER_PID" >/dev/null 2>&1 || true
+        wait "$RECORDER_PID" >/dev/null 2>&1 || true
     fi
     [[ -n "$WINDOW_PID" ]] && kill "$WINDOW_PID" >/dev/null 2>&1 || true
     [[ -n "$SHELL_PID" ]] && kill "$SHELL_PID" >/dev/null 2>&1 || true
     [[ -n "$WIREPLUMBER_PID" ]] && kill "$WIREPLUMBER_PID" >/dev/null 2>&1 || true
     [[ -n "$PIPEWIRE_PID" ]] && kill "$PIPEWIRE_PID" >/dev/null 2>&1 || true
-    if [[ "${BLIP_DEMO_INSIDE:-0}" == 1 && $result == 0 ]]; then
-        rm -rf -- "$WORK_DIR"
-    fi
+    # The parent removes the profile after D-Bus and its activated services have stopped.
+    # Deleting it here races with those services still writing their runtime files.
+    return "$result"
 }
 
 for tool in gnome-shell gsettings glib-compile-schemas dbus-run-session gdbus gjs ffmpeg ffprobe pipewire wireplumber pw-cli wpctl; do
@@ -66,6 +82,7 @@ if [[ "${BLIP_DEMO_INSIDE:-0}" != 1 ]]; then
     write_status starting "Starting isolated D-Bus and headless GNOME Shell."
     mkdir -p "$WORK_DIR/runtime"
     chmod 700 "$WORK_DIR/runtime"
+    prepare_private_xdg
     export BLIP_DEMO_OUTPUT_DIR="$OUTPUT_DIR"
     export BLIP_DEMO_OUTPUT_FILE="$OUTPUT_FILE"
     export BLIP_DEMO_WORK_DIR="$WORK_DIR"
@@ -76,8 +93,11 @@ if [[ "${BLIP_DEMO_INSIDE:-0}" != 1 ]]; then
         BLIP_DEMO_WORK_DIR="$WORK_DIR" \
         BLIP_DEMO_WAYLAND_NAME="$WAYLAND_NAME" \
         "$0" --inside > "$WORK_DIR/session.log" 2>&1; then
+        cp "$WORK_DIR/session.log" "$OUTPUT_DIR/session.log"
+        cp "$WORK_DIR/shell.log" "$OUTPUT_DIR/shell.log"
         notify_host complete
         rm -rf -- "$WORK_DIR"
+        printf 'Saved video: %s\nCompletion marker: %s\n' "$OUTPUT_FILE" "$DONE_FILE"
         exit 0
     else
         result=$?
@@ -94,23 +114,12 @@ trap cleanup EXIT INT TERM
 
 WORK_DIR="$BLIP_DEMO_WORK_DIR"
 WAYLAND_NAME="$BLIP_DEMO_WAYLAND_NAME"
-export XDG_RUNTIME_DIR="$WORK_DIR/runtime"
-export XDG_DATA_HOME="$WORK_DIR/data"
-export XDG_CONFIG_HOME="$WORK_DIR/config"
-export XDG_CACHE_HOME="$WORK_DIR/cache"
-export XDG_STATE_HOME="$WORK_DIR/state"
-export XDG_DATA_DIRS="$XDG_DATA_HOME:/usr/local/share:/usr/share${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}"
-export XDG_CURRENT_DESKTOP=GNOME
-export XDG_SESSION_TYPE=wayland
-export XDG_SESSION_DESKTOP=gnome
-export PIPEWIRE_RUNTIME_DIR="$XDG_RUNTIME_DIR"
-export GTK_A11Y=none
-export NO_AT_BRIDGE=1
-mkdir -p "$XDG_DATA_HOME/gnome-shell/extensions" "$XDG_DATA_HOME/glib-2.0/schemas" "$XDG_CONFIG_HOME/dconf" "$XDG_CACHE_HOME" "$XDG_STATE_HOME"
+prepare_private_xdg
 
 EXT_DIR="$XDG_DATA_HOME/gnome-shell/extensions/blip@dixonSolutions"
 mkdir -p "$EXT_DIR/schemas"
 cp "$PROJECT_DIR/metadata.json" "$PROJECT_DIR/extension.js" "$PROJECT_DIR/prefs.js" "$EXT_DIR/"
+cp -r "$PROJECT_DIR/icons" "$EXT_DIR/"
 cp "$PROJECT_DIR/schemas/org.gnome.shell.extensions.blip.gschema.xml" "$EXT_DIR/schemas/"
 cp "$PROJECT_DIR/schemas/org.gnome.shell.extensions.blip.gschema.xml" "$XDG_DATA_HOME/glib-2.0/schemas/"
 glib-compile-schemas "$EXT_DIR/schemas"
@@ -119,6 +128,9 @@ export GSETTINGS_SCHEMA_DIR="$XDG_DATA_HOME/glib-2.0/schemas"
 
 gsettings set org.gnome.shell disable-user-extensions false
 gsettings set org.gnome.shell enabled-extensions "['blip@dixonSolutions']"
+gsettings set org.gnome.shell welcome-dialog-last-shown-version "$(gnome-shell --version | awk '{print $3}')"
+gsettings set org.gnome.desktop.interface enable-animations false
+gsettings set org.gnome.desktop.session idle-delay 0
 gsettings set org.gnome.shell.extensions.blip blips '[]'
 gsettings set org.gnome.shell.extensions.blip add-shortcut "['<Super><Alt>b']"
 gsettings set org.gnome.shell.extensions.blip remove-shortcut "['<Super><Alt>BackSpace']"
@@ -190,14 +202,26 @@ WAYLAND_DISPLAY="$WAYLAND_NAME" GDK_BACKEND=wayland \
 WINDOW_PID=$!
 sleep 2
 
-WEBM_BASE="$WORK_DIR/blip-demo"
-WEBM_FILE="$WEBM_BASE.webm"
-record_result="$(gdbus call --session --dest org.gnome.Shell.Screencast \
-    --object-path /org/gnome/Shell/Screencast \
-    --method org.gnome.Shell.Screencast.Screencast \
-    "$WEBM_BASE" "{'framerate': <int32 24>, 'draw-cursor': <false>}")"
-[[ "$record_result" == *"(true,"* ]] || { echo "Could not start screen recording: $record_result" >&2; exit 1; }
-RECORDING_STARTED=1
+CAPTURE_BASE="$WORK_DIR/blip-demo"
+RECORDER_READY="$WORK_DIR/recorder.ready"
+gjs -m "$SCRIPT_DIR/record-screen.js" "$CAPTURE_BASE" "$RECORDER_READY" \
+    > "$WORK_DIR/recorder.log" 2>&1 &
+RECORDER_PID=$!
+recorder_ready=0
+for _ in $(seq 1 40); do
+    if [[ -s "$RECORDER_READY" ]]; then
+        recorder_ready=1
+        break
+    fi
+    if ! kill -0 "$RECORDER_PID" >/dev/null 2>&1; then
+        cat "$WORK_DIR/recorder.log" >&2
+        exit 1
+    fi
+    sleep 0.25
+done
+(( recorder_ready )) || { cat "$WORK_DIR/recorder.log" >&2; echo "GNOME Screencast did not start." >&2; exit 1; }
+# The selected encoder determines the container (MP4 or WebM); use the returned filename.
+CAPTURE_FILE="$(< "$RECORDER_READY")"
 write_status recording "Headless GNOME capture is running; this script will finish automatically."
 
 set_blips() {
@@ -217,11 +241,11 @@ sleep 2
 set_blips '[]'
 sleep 2
 
-gdbus call --session --dest org.gnome.Shell.Screencast \
-    --object-path /org/gnome/Shell/Screencast \
-    --method org.gnome.Shell.Screencast.StopScreencast >/dev/null
-RECORDING_STARTED=0
-ffmpeg -hide_banner -loglevel error -y -i "$WEBM_FILE" \
+kill -TERM "$RECORDER_PID"
+wait "$RECORDER_PID"
+RECORDER_PID=""
+[[ -s "$CAPTURE_FILE" ]] || { cat "$WORK_DIR/recorder.log" >&2; echo "GNOME Screencast did not create $CAPTURE_FILE." >&2; exit 1; }
+ffmpeg -hide_banner -loglevel error -y -i "$CAPTURE_FILE" \
     -c:v libx264 -preset medium -crf 20 -pix_fmt yuv420p -movflags +faststart \
     "$OUTPUT_FILE"
 ffmpeg -hide_banner -loglevel error -y -ss 7 -i "$OUTPUT_FILE" \
