@@ -7,7 +7,7 @@ Blip is a GNOME Shell extension that puts fake screen damage on your desktop: a 
 | Effect | Shortcut | Sound |
 | --- | --- | --- |
 | **Blip**: a dark glass or solid color block that hides the pointer while it is over it | **Super+Alt+B** | foam dropping, landing as the blip lands |
-| **Screen crack**: the whole screen shatters from where the pointer is, cracks running to the edges | **Super+Alt+C** | glass shattering, cracks spread with it |
+| **Screen crack**: a smashed LCD from where the pointer is: black ink bleeding out along the cracks, dead coloured lines across the panel, hairline cracks in the cover glass running to the edges | **Super+Alt+C** | glass shattering, cracks spread with it |
 | **Paparazzi**: camera flashes going off across the screen, then again every few seconds | **Super+Alt+P** | a shutter click on every flash |
 | **Dead pixels**: three stuck pixels in random places | **Super+Alt+D** | a soft beep as each one appears |
 

@@ -34,6 +34,8 @@ const PIXEL_COLORS = ['#000000ff', '#000000ff', '#000000ff', '#ffffffff', '#ff1a
 const FOAM_LAND = 180;
 const FOAM_DROP = 28;
 const CRACK_SPREAD = 250;
+// The liquid crystal keeps bleeding out after the glass has cracked.
+const INK_SPREAD = 1400;
 const PAPARAZZI_FLASHES = [0, 120, 200, 370, 450, 660, 740, 830, 1080, 1200];
 const FLASH_RISE = 25;
 const FLASH_FADE = 110;
@@ -84,10 +86,10 @@ function seededRandom(seed) {
 
 // A crack pattern in units of the screen diagonal, relative to the impact point.
 // Lines carry each point's distance from the impact along the crack, so the pattern can spread;
-// facets are the slightly differently lit pieces of glass between the cracks.
+// the broken LCD underneath is described by ink, blots, bars and band.
 function generateCrack(seed) {
     const rand = seededRandom(seed);
-    const crack = {lines: [], facets: [], chips: [], glints: [], maxD: 0};
+    const crack = {lines: [], glints: [], maxD: 0};
     const push = (pts, width) => {
         crack.lines.push({pts, width});
         crack.maxD = Math.max(crack.maxD, pts.at(-1)[2]);
@@ -104,7 +106,7 @@ function generateCrack(seed) {
             y += Math.sin(heading) * step;
             travelled += step;
             pts.push([x, y, d + travelled]);
-            if (depth < 2 && travelled > 0.03 && rand() < (depth ? 0.012 : 0.03)) {
+            if (depth < 2 && travelled > 0.03 && rand() < (depth ? 0.008 : 0.018)) {
                 grow(x, y, heading + (rand() < 0.5 ? -1 : 1) * (0.25 + rand() * 0.55), d + travelled,
                     (length - travelled) * (0.25 + rand() * 0.6), width * 0.7, depth + 1);
             }
@@ -114,7 +116,7 @@ function generateCrack(seed) {
         push(pts, width);
         return pts;
     };
-    const count = 14 + Math.floor(rand() * 8);
+    const count = 9 + Math.floor(rand() * 7);
     const radials = [];
     for (let i = 0; i < count; i++) {
         const angle = (i / count) * Math.PI * 2 + (rand() - 0.5) * (Math.PI * 2 / count) * 0.8;
@@ -122,13 +124,12 @@ function generateCrack(seed) {
         const r0 = rand() * 0.005;
         radials.push(grow(Math.cos(angle) * r0, Math.sin(angle) * r0, angle, r0, long ? 0.9 + rand() * 0.5 : 0.06 + rand() * 0.3, long ? 1.6 : 1.1, 0));
     }
-    // A spider web of ring cracks around the impact joins neighbouring radial cracks with near-straight chords.
+    // A few ring cracks around the impact join neighbouring radial cracks with near-straight chords.
     const at = (pts, r) => pts.find(([px, py]) => Math.hypot(px, py) >= r);
-    const rings = [0.011, 0.02, 0.032, 0.05, 0.075, 0.11, 0.155].map(r => r * (0.85 + rand() * 0.3));
-    const chords = rings.map(() => []);
+    const rings = [0.02, 0.04, 0.07].map(r => r * (0.85 + rand() * 0.3));
     rings.forEach((ring, k) => {
         for (let i = 0; i < count; i++) {
-            if (rand() > 0.97 - k * 0.1)
+            if (rand() > 0.6 - k * 0.15)
                 continue;
             const p = at(radials[i], ring), q = at(radials[(i + 1) % count], ring * (0.9 + rand() * 0.2));
             if (!p || !q)
@@ -143,32 +144,46 @@ function generateCrack(seed) {
             }
             pts.push([q[0], q[1], p[2] + span]);
             push(pts, 0.8 + (1 - k / rings.length) * 0.4);
-            chords[k][i] = [p, q];
         }
     });
-    // Each piece of glass catches the light a little differently.
-    const shade = (pts, d, bright) => crack.facets.push({pts, d, rgba: rand() < (bright ? 0.85 : 0.55)
-        ? [1, 1, 1, bright ? 0.05 + rand() * 0.1 : 0.01 + rand() * 0.035]
-        : [0, 0, 0, 0.015 + rand() * 0.035]});
-    for (let i = 0; i < count; i++) {
-        if (chords[0][i])
-            shade([[0, 0], chords[0][i][0], chords[0][i][1]], rings[0], true);
-        for (let k = 0; k + 1 < rings.length; k++) {
-            const inner = chords[k][i], outer = chords[k + 1][i];
-            if (inner && outer && rand() < 0.8)
-                shade([inner[0], inner[1], outer[1], outer[0]], rings[k + 1], k < 2);
-        }
+    // Under the glass the LCD breaks too: liquid crystal bleeds out as a black blot that runs along the
+    // cracks, and broken row and column drivers draw bright lines right across the panel.
+    // Many small harmonics give the blot a rough, torn edge.
+    const harmonics = n => Array.from({length: n}, (_, i) => ({k: i + 2, a: (0.04 + rand() * 0.2) / (i + 1) ** 0.85, p: rand() * Math.PI * 2}));
+    // Ink creeps furthest along the cracks, as tapering tendrils.
+    const tendrils = radials.filter(() => rand() < 0.7).map(pts => {
+        const len = 0.03 + rand() * 0.16;
+        return {pts: pts.filter(p => p[2] <= len), len, width: 0.004 + rand() * 0.008};
+    }).filter(tendril => tendril.pts.length > 1);
+    crack.ink = {r: 0.022 + rand() * 0.025, harmonics: harmonics(22), tendrils};
+    crack.blots = [];
+    for (const pts of radials) {
+        if (rand() < 0.5)
+            continue;
+        const point = pts[Math.min(pts.length - 1, 3 + Math.floor(rand() * Math.min(25, pts.length)))];
+        crack.blots.push({x: point[0], y: point[1], d: point[2], r: 0.003 + rand() * 0.01, harmonics: harmonics(10)});
     }
-    // Crushed glass right at the impact.
-    for (let i = 0; i < 70; i++) {
-        const r = rand() ** 1.5 * 0.013, angle = rand() * Math.PI * 2, x = Math.cos(angle) * r, y = Math.sin(angle) * r;
-        const pts = [];
-        for (let j = 0; j < 3; j++) {
-            const spin = angle + rand() * Math.PI * 2, reach = 0.0015 + rand() * 0.004;
-            pts.push([x + Math.cos(spin) * reach, y + Math.sin(spin) * reach]);
+    const colors = [[1, 0, 1], [0, 1, 0.2], [0, 1, 1], [1, 1, 1], [1, 1, 1], [0, 0, 0], [1, 0.9, 0], [0.2, 0.3, 1]];
+    const color = () => colors[Math.floor(rand() * colors.length)];
+    crack.bars = [];
+    const bundle = (vertical, pos, offset, end) => {
+        const lines = 1 + Math.floor(rand() * 3);
+        for (let i = 0; i < lines; i++) {
+            const width = 1 + Math.floor(rand() * 3);
+            crack.bars.push({vertical, pos, offset, width, rgb: color(), alpha: 0.75 + rand() * 0.25, end});
+            offset += width;
         }
-        crack.chips.push({pts, d: r, alpha: 0.15 + rand() * 0.45});
-    }
+    };
+    // Lines through the impact are the most likely; some only run from the impact to one edge.
+    bundle(true, null, Math.round((rand() - 0.5) * 30), rand() < 0.35 ? (rand() < 0.5 ? -1 : 1) : 0);
+    if (rand() < 0.6)
+        bundle(false, null, Math.round((rand() - 0.5) * 30), rand() < 0.4 ? (rand() < 0.5 ? -1 : 1) : 0);
+    for (let i = Math.floor(rand() * 4); i > 0; i--)
+        bundle(true, rand(), 0, 0);
+    for (let i = Math.floor(rand() * 2.5); i > 0; i--)
+        bundle(false, rand(), 0, 0);
+    // Sometimes a whole band of columns turns to rainbow noise.
+    crack.band = rand() < 0.55 ? {offset: Math.round((rand() - 0.5) * 300), width: 8 + Math.floor(rand() * 26)} : null;
     return crack;
 }
 
@@ -730,12 +745,15 @@ export default class BlipExtension extends Extension {
     _spreadCrack(blip) {
         blip.art.visible = true;
         blip.crackProgress = 0;
+        blip.inkProgress = 0;
         blip.art.queue_repaint();
-        this._runTimeline(blip, CRACK_SPREAD, elapsed => {
+        this._runTimeline(blip, INK_SPREAD, elapsed => {
             blip.crackProgress = Math.min(1, elapsed / CRACK_SPREAD);
+            blip.inkProgress = Math.min(1, elapsed / INK_SPREAD);
             blip.art.queue_repaint();
         }, () => {
             blip.crackProgress = 1;
+            blip.inkProgress = 1;
             blip.art.queue_repaint();
         });
     }
@@ -853,7 +871,7 @@ export default class BlipExtension extends Extension {
         const body = new St.Widget({style_class: 'blip-overlay', layout_manager: new Clutter.BinLayout()});
         actor.add_child(body);
         const blip = {data, actor, body, clickCount: 0, clickTimer: 0, config: false, drag: null, grab: null,
-            art: null, crack: null, crackProgress: 1, flashes: [], timeline: null, burstTimer: 0, revealTimer: 0};
+            art: null, crack: null, crackProgress: 1, inkProgress: 1, flashes: [], timeline: null, burstTimer: 0, revealTimer: 0};
         if (screen) {
             blip.art = new St.DrawingArea({x_expand: true, y_expand: true});
             blip.art.connect('repaint', area => this._paint(blip, area));
@@ -928,39 +946,12 @@ export default class BlipExtension extends Extension {
         const ox = (blip.data.ix ?? 0.5) * width, oy = (blip.data.iy ?? 0.5) * height;
         const X = x => ox + x * size, Y = y => oy + y * size;
         const limit = blip.crackProgress * crack.maxD;
-        const polygon = pts => {
-            cr.moveTo(X(pts[0][0]), Y(pts[0][1]));
-            for (const [x, y] of pts.slice(1))
-                cr.lineTo(X(x), Y(y));
-            cr.closePath();
-        };
-        for (const {pts, d, rgba} of crack.facets) {
-            if (d > limit)
-                continue;
-            cr.setSourceRGBA(...rgba);
-            polygon(pts);
-            cr.fill();
-        }
-        // Frosted, crushed glass at the point of impact.
-        const frost = new Cairo.RadialGradient(ox, oy, 0, ox, oy, size * 0.012);
-        frost.addColorStopRGBA(0, 1, 1, 1, 0.55 * blip.crackProgress);
-        frost.addColorStopRGBA(0.35, 0.92, 0.95, 0.97, 0.25 * blip.crackProgress);
-        frost.addColorStopRGBA(1, 1, 1, 1, 0);
-        cr.setSource(frost);
-        cr.arc(ox, oy, size * 0.012, 0, Math.PI * 2);
-        cr.fill();
-        for (const {pts, d, alpha} of crack.chips) {
-            if (d > limit)
-                continue;
-            cr.setSourceRGBA(1, 1, 1, alpha);
-            polygon(pts);
-            cr.fill();
-        }
+        this._paintPanel(blip, cr, width, height, ox, oy, size);
         cr.setLineCap(Cairo.LineCap.ROUND);
         cr.setLineJoin(Cairo.LineJoin.ROUND);
         // Each crack is a dark fissure with a bright refracting edge, so it reads on light and dark content.
         // Cracks thin out and fade the further they run from the impact.
-        for (const [dx, r, g, b, alpha, scale] of [[0.9, 0, 0, 0, 0.5, 2.1], [0, 1, 1, 1, 0.9, 1]]) {
+        for (const [dx, r, g, b, alpha, scale] of [[0.8, 0, 0, 0, 0.45, 1.6], [0, 0.92, 0.95, 1, 0.75, 0.75]]) {
             for (const {pts, width: lineWidth} of crack.lines) {
                 for (let start = 0; start + 1 < pts.length && pts[start][2] <= limit; start += 6) {
                     const fade = Math.min(1, pts[start][2] / 0.9);
@@ -991,6 +982,79 @@ export default class BlipExtension extends Extension {
             cr.setSource(glint);
             cr.arc(X(x), Y(y), r * size, 0, Math.PI * 2);
             cr.fill();
+        }
+    }
+
+    // The broken LCD under the glass: dead lines, a band of noise and the spreading ink.
+    _paintPanel(blip, cr, width, height, ox, oy, size) {
+        const {crack} = blip;
+        const t = blip.inkProgress;
+        // Lines flicker on as the panel's drivers fail, then hold.
+        if (t > 0.02) {
+            for (const {vertical, pos, offset, width: lineWidth, rgb, alpha, end} of crack.bars) {
+                const flicker = t < 0.3 && Math.random() < 0.45 ? 0.15 : 1;
+                cr.setSourceRGBA(...rgb, alpha * flicker);
+                if (vertical) {
+                    const x = Math.round(pos === null ? ox + offset : pos * width);
+                    cr.rectangle(x, end > 0 ? oy : 0, lineWidth, end ? (end > 0 ? height - oy : oy) : height);
+                } else {
+                    const y = Math.round(pos === null ? oy + offset : pos * height);
+                    cr.rectangle(end > 0 ? ox : 0, y, end ? (end > 0 ? width - ox : ox) : width, lineWidth);
+                }
+                cr.fill();
+            }
+            if (crack.band) {
+                const x = ox + crack.band.offset;
+                const gradient = new Cairo.LinearGradient(x, 0, x + crack.band.width, 0);
+                [[1, 0, 0.6], [1, 1, 0], [0, 1, 0.4], [0, 0.9, 1], [0.3, 0.2, 1], [1, 0, 1]].forEach((rgb, i, all) =>
+                    gradient.addColorStopRGBA(i / (all.length - 1), ...rgb, 0.7));
+                cr.setSource(gradient);
+                cr.rectangle(x, 0, crack.band.width, height);
+                cr.fill();
+            }
+        }
+        // The ink blot: a soft coloured rim where the crystal is only partly dead, then solid black.
+        const grow = 0.2 + 0.8 * (1 - (1 - t) ** 3);
+        const blob = (ink, cx, cy, scale) => {
+            for (let i = 0; i <= 160; i++) {
+                const angle = (i / 160) * Math.PI * 2;
+                let r = 1;
+                for (const {k, a, p} of ink.harmonics)
+                    r += a * Math.sin(k * angle + p);
+                r = Math.max(0.3, r) * ink.r * size * scale * grow;
+                const x = cx + Math.cos(angle) * r, y = cy + Math.sin(angle) * r;
+                if (i === 0)
+                    cr.moveTo(x, y);
+                else
+                    cr.lineTo(x, y);
+            }
+            cr.closePath();
+            cr.fill();
+        };
+        const tendrils = scale => {
+            for (const {pts, len, width: tendrilWidth} of crack.ink.tendrils) {
+                const reach = len * grow;
+                for (let i = 1; i < pts.length && pts[i - 1][2] < reach; i++) {
+                    const taper = 1 - pts[i - 1][2] / reach;
+                    cr.setLineWidth(Math.max(0.6, tendrilWidth * size * taper * scale));
+                    cr.moveTo(ox + pts[i - 1][0] * size, oy + pts[i - 1][1] * size);
+                    cr.lineTo(ox + pts[i][0] * size, oy + pts[i][1] * size);
+                    cr.stroke();
+                }
+            }
+        };
+        cr.setLineCap(Cairo.LineCap.ROUND);
+        const rim = [[0.5, 0.15, 0.7], [0.3, 0.15, 0.75], [0.1, 0.3, 0.75], [0.05, 0.45, 0.65], [0.05, 0.12, 0.25]];
+        const passes = rim.map((rgb, i) => [1.4 - i * 0.08, [...rgb, 0.1 + i * 0.04]]);
+        passes.push([1, [0.005, 0.005, 0.01, 0.97]]);
+        for (const [scale, rgba] of passes) {
+            cr.setSourceRGBA(...rgba);
+            blob(crack.ink, ox, oy, scale);
+            tendrils(scale * 1.6 - 0.6);
+            for (const blot of crack.blots) {
+                if (blot.d <= crack.maxD * t)
+                    blob(blot, ox + blot.x * size, oy + blot.y * size, scale);
+            }
         }
     }
 
