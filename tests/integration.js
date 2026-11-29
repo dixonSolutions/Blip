@@ -357,8 +357,11 @@ async function runTests() {
     await click(3);
     check(pixel.config && Main.modalCount === 1, 'triple-click near a dead pixel opens move');
     const pixelStart = {...pixel.data};
-    await drag(pixel.data.x + 1, pixel.data.y + 1, 40, 30);
-    check(pixel.data.x === pixelStart.x + 40 && pixel.data.width === pixelStart.width, 'dragging moves the pixel without resizing it');
+    // Pixels land anywhere, so drag towards the middle of the screen to stay clear of the edges.
+    const dx = pixel.data.x > monitor.x + monitor.width / 2 ? -40 : 40;
+    const dy = pixel.data.y > monitor.y + monitor.height / 2 ? -30 : 30;
+    await drag(pixel.data.x + 1, pixel.data.y + 1, dx, dy);
+    check(pixel.data.x === pixelStart.x + dx && pixel.data.width === pixelStart.width, 'dragging moves the pixel without resizing it');
     await key(Clutter.KEY_Return);
     await move(pixel.data.x - 6, pixel.data.y + 4);
     await click(2);
