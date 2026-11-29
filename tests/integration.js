@@ -19,8 +19,13 @@ const settle = () => Scripting.sleep(150);
 async function runTests() {
     Main.overview.hide();
     await Scripting.sleep(1000);
-    const entry = Main.extensionManager.lookup('blip@dixonSolutions');
-    check(entry?.state === 1, `extension enabled (${entry?.error ?? ''})`);
+    // The Shell may still be loading extensions when the script starts.
+    let entry = Main.extensionManager.lookup('blip@dixonSolutions');
+    for (let i = 0; i < 100 && entry?.state !== 1; i++) {
+        await Scripting.sleep(100);
+        entry = Main.extensionManager.lookup('blip@dixonSolutions');
+    }
+    check(entry?.state === 1, `extension enabled (state ${entry?.state}, ${entry?.error || 'no error'})`);
     let ext = entry.stateObj;
     let settings = ext._settings;
     if (GLib.getenv('BLIP_TRACE_INPUT')) {
@@ -287,10 +292,26 @@ async function runTests() {
     const picked = global.stage.get_actor_at_pos(Clutter.PickMode.REACTIVE, monitor.x + 700, monitor.y + 300);
     check(!picked || !crack.actor.contains(picked), 'clicks go through the crack');
     check(!ext._pointerHidden, 'cursor stays visible over a crack');
+    // A small control blip sits at the impact and takes the effect's clicks.
+    const controlAt = blip => ext._controlCenter(blip).map(Math.round);
+    let [cx, cy] = controlAt(crack);
+    const onControl = global.stage.get_actor_at_pos(Clutter.PickMode.REACTIVE, cx, cy);
+    check(crack.control?.is_mapped() && onControl === crack.control, 'crack has a clickable control blip at the impact');
     await shot('crack');
-    await shortcut(Clutter.KEY_BackSpace);
-    await Scripting.sleep(100);
-    check(!ext._blips.includes(crack) && ext._sound.played.at(-1) === 'poof', 'remove shortcut removes the crack with a poof');
+    await move(cx, cy);
+    await click(3);
+    check(crack.config && Main.modalCount === 1, 'triple-click on the control blip starts moving the crack');
+    const startIx = crack.data.ix;
+    await drag(cx, cy, 120, 60);
+    await key(Clutter.KEY_Return);
+    check(!crack.config && Math.abs((crack.data.ix - startIx) * monitor.width - 120) < 2 &&
+        Math.abs(saved().find(data => data.id === crack.data.id).ix - crack.data.ix) < 1e-6 && !crack.actor.reactive,
+    'dragging the control blip moves the crack, Enter saves it and clicks pass through again');
+    [cx, cy] = controlAt(crack);
+    await move(cx, cy);
+    await click(2);
+    await Scripting.sleep(clickTimeout + 100);
+    check(!ext._blips.includes(crack) && ext._sound.played.at(-1) === 'poof', 'double-click on the control blip removes the crack with a poof');
 
     await shortcut(Clutter.KEY_p);
     const paparazzi = ext._blips.at(-1);
@@ -303,7 +324,11 @@ async function runTests() {
     await shot('paparazzi');
     await Scripting.sleep(1600);
     check(!paparazzi.timeline && paparazzi.burstTimer > 0, 'burst ends and the next one is scheduled');
-    ext._removeBlip(paparazzi);
+    [cx, cy] = controlAt(paparazzi);
+    await move(cx + 200 < monitor.x + monitor.width ? cx + 200 : cx - 200, cy);
+    await shortcut(Clutter.KEY_BackSpace);
+    await Scripting.sleep(100);
+    check(!ext._blips.includes(paparazzi) && ext._sound.played.at(-1) === 'poof', 'remove shortcut removes paparazzi anywhere on the screen');
 
     ext._sound.played = [];
     await shortcut(Clutter.KEY_d);

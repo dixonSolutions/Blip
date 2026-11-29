@@ -17,6 +17,8 @@ const HINT_FADE_TIME = 200;
 const READY_GAP = 10;
 // Corner handles use the Shell's screenshot selector style and sit half outside the blip, so grabs reach past the edge.
 const HANDLE_REACH = 12;
+// The small blip that sits at a crack's impact (or among the paparazzi) and takes its clicks.
+const CONTROL_SIZE = 22;
 const MIN_SIZE = 80;
 // Dead pixels are tiny, so their clickable area reaches this far past the visible pixel.
 const PIXEL_SIZE = 3;
@@ -422,7 +424,7 @@ export default class BlipExtension extends Extension {
         for (const {id, key} of EFFECTS)
             bind(key, () => this._addEffect(id));
         bind('remove-shortcut', () => this._withPointerBlip(blip => this._removeBlip(blip)));
-        bind('configure-shortcut', () => this._withPointerBlip(blip => this._configureBlip(blip), false));
+        bind('configure-shortcut', () => this._withPointerBlip(blip => this._configureBlip(blip)));
         bind('clear-shortcut', () => this._removeAll());
     }
 
@@ -653,9 +655,8 @@ export default class BlipExtension extends Extension {
             else
                 this._startBurst(blip);
         });
-        const remove = this._settings.get_strv('remove-shortcut')[0];
-        this._showHint(`${effect === 'crack' ? 'Screen cracked' : 'Paparazzi added'} · ` +
-            (remove ? `${accelLabel(remove)} removes it` : 'Remove it from the top bar menu'));
+        this._showHint(`${effect === 'crack' ? 'Screen cracked' : 'Paparazzi added'} · Use the small blip: ` +
+            this._gestureHint());
         return blip;
     }
 
@@ -857,6 +858,12 @@ export default class BlipExtension extends Extension {
             blip.art = new St.DrawingArea({x_expand: true, y_expand: true});
             blip.art.connect('repaint', area => this._paint(blip, area));
             body.add_child(blip.art);
+            // The rest of the screen lets clicks through; this small blip is how you click the effect.
+            blip.control = new St.Widget({reactive: true, width: CONTROL_SIZE, height: CONTROL_SIZE});
+            blip.control.connect('button-press-event', (_actor, event) => this._pointerDown(blip, event));
+            blip.control.connect('button-release-event', (_actor, event) => this._pointerUp(blip, event));
+            blip.control.connect('motion-event', (_actor, event) => this._pointerMove(blip, event));
+            actor.add_child(blip.control);
         }
         // Placement guides, shown only while the blip is being configured.
         blip.guides = [];
@@ -1131,9 +1138,18 @@ export default class BlipExtension extends Extension {
             const background = data.mode === 'color' ? cssColor(data.color) : `rgba(0, 0, 0, ${1 - (1 - data.tint) ** 2})`;
             style = `background-color: ${background}; border-radius: ${radius}px;`;
         }
-        if (blip.config && data.effect !== 'pixel')
+        if (blip.config && data.effect === 'blip')
             style += ' border: 2px solid white;';
         body.set_style(style);
+        if (blip.control) {
+            const [cx, cy] = this._controlCenter(blip);
+            blip.control.set_position(Math.round(cx - data.x - CONTROL_SIZE / 2), Math.round(cy - data.y - CONTROL_SIZE / 2));
+            blip.control.set_style(`background-color: rgba(0, 0, 0, 0.82); border-radius: 7px; ` +
+                (blip.config ? 'border: 2px solid white;' : 'border: 1px solid rgba(255, 255, 255, 0.28);'));
+            // While moving, the whole screen catches the drag; otherwise only the control blip does.
+            actor.reactive = blip.config;
+            blip.art?.queue_repaint();
+        }
         for (const guide of blip.guides)
             guide.visible = blip.config;
         blip.ready.visible = blip.config;
@@ -1141,6 +1157,13 @@ export default class BlipExtension extends Extension {
             const [, readyWidth] = blip.ready.get_preferred_width(-1);
             const [, readyHeight] = blip.ready.get_preferred_height(readyWidth);
             const reach = data.effect === 'pixel' ? PIXEL_REACH : HANDLE_REACH;
+            if (blip.control) {
+                const x = blip.control.x + (CONTROL_SIZE - readyWidth) / 2;
+                const above = blip.control.y - readyHeight - READY_GAP >= 0;
+                blip.ready.set_position(Math.floor(Math.max(0, Math.min(x, data.width - readyWidth))),
+                    above ? blip.control.y - readyHeight - READY_GAP : blip.control.y + CONTROL_SIZE + READY_GAP);
+                return;
+            }
             // Above the top edge, or below it when the blip touches the top of the screen.
             const above = data.y - readyHeight - READY_GAP - reach >= 0;
             const below = data.effect === 'pixel' ? top + data.height + reach + READY_GAP : top + HANDLE_SIZE + READY_GAP;
@@ -1179,7 +1202,7 @@ export default class BlipExtension extends Extension {
         if (!zone)
             return Clutter.EVENT_STOP;
         const {data} = blip;
-        blip.drag = {x, y, startX: data.x, startY: data.y,
+        blip.drag = {x, y, startX: data.x, startY: data.y, startIx: data.ix, startIy: data.iy,
             startW: data.width, startH: data.height,
             resize: zone.right || zone.left || zone.top || zone.bottom, ...zone};
         blip.actor.set_cursor_type(blip.drag.resize ? this._resizeCursor(zone) : Clutter.CursorType.GRABBING);
@@ -1194,8 +1217,18 @@ export default class BlipExtension extends Extension {
         return x >= left && y >= top && x < left + ready.width && y < top + ready.height;
     }
 
+    _controlCenter({data}) {
+        return [data.x + (data.ix ?? 0.5) * data.width, data.y + (data.iy ?? 0.5) * data.height];
+    }
+
     _zoneAt(blip, x, y) {
         const {data} = blip;
+        if (blip.control) {
+            const [cx, cy] = this._controlCenter(blip);
+            const reach = CONTROL_SIZE / 2 + HANDLE_REACH;
+            return Math.abs(x - cx) <= reach && Math.abs(y - cy) <= reach
+                ? {right: false, left: false, bottom: false, top: false} : null;
+        }
         const reach = data.effect === 'pixel' ? PIXEL_REACH : HANDLE_REACH;
         if (x < data.x - reach || y < data.y - reach ||
             x >= data.x + data.width + reach || y >= data.y + data.height + reach)
@@ -1259,6 +1292,10 @@ export default class BlipExtension extends Extension {
                 blip.data.y = blip.drag.startY + blip.drag.startH - height;
                 blip.data.height = height;
             }
+        } else if (blip.control) {
+            // Moving the control blip moves the whole crack (or the paparazzi) with it.
+            blip.data.ix = Math.max(0.04, Math.min(0.96, blip.drag.startIx + dx / blip.data.width));
+            blip.data.iy = Math.max(0.04, Math.min(0.96, blip.drag.startIy + dy / blip.data.height));
         } else {
             blip.data.x = blip.drag.startX + dx;
             blip.data.y = blip.drag.startY + dy;

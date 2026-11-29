@@ -11,7 +11,7 @@ Blip is a GNOME Shell extension that puts fake screen damage on your desktop: a 
 | **Paparazzi**: camera flashes going off across the screen, then again every few seconds | **Super+Alt+P** | a shutter click on every flash |
 | **Dead pixels**: three stuck pixels in random places | **Super+Alt+D** | a soft beep as each one appears |
 
-- Cracks and paparazzi cover the whole monitor with no background, and clicks go straight through them, so you can keep working on a "broken" screen.
+- Cracks and paparazzi cover the whole monitor with no background, and clicks go straight through them, so you can keep working on a "broken" screen. A small dark blip sits at the crack's impact (or where the paparazzi started) and takes their clicks: double-click it to remove the effect, triple-click it and drag to move the crack somewhere else.
 - A blip opens in placement mode: hold the middle to drag, drag an edge or corner to resize, then press **Enter** or **Ready**. **Escape** discards it.
 - Double-click a blip or dead pixel to remove it (a soft poof); triple-click it to move it again. Dead pixels have a few pixels of slack around them so they are easy to hit.
 - **Super+Alt+Backspace** removes the effect under the pointer, **Super+Alt+Enter** moves it, and **Super+Alt+Delete** removes everything.
