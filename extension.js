@@ -1,4 +1,6 @@
+import Cairo from 'cairo';
 import Clutter from 'gi://Clutter';
+import Cogl from 'gi://Cogl';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
@@ -7,7 +9,6 @@ import Shell from 'gi://Shell';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
-import * as PointerWatcher from 'resource:///org/gnome/shell/ui/pointerWatcher.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {Slider} from 'resource:///org/gnome/shell/ui/slider.js';
 
@@ -16,25 +17,246 @@ const HINT_FADE_TIME = 200;
 const READY_GAP = 10;
 // Corner handles use the Shell's screenshot selector style and sit half outside the blip, so grabs reach past the edge.
 const HANDLE_REACH = 12;
-const STICK_MODES = [
-    ['ultra', 'Ultra stick'],
-    ['light', 'Light stick'],
-    ['surface', 'Surface stick'],
+const MIN_SIZE = 80;
+// Dead pixels are tiny, so their clickable area reaches this far past the visible pixel.
+const PIXEL_SIZE = 3;
+const PIXEL_REACH = 10;
+const PIXEL_BATCH = 3;
+const PIXEL_STAGGER = 160;
+const PIXEL_COLORS = ['#000000ff', '#000000ff', '#000000ff', '#ffffffff', '#ff1a1aff', '#19ff3cff', '#2a5bffff'];
+
+// These follow the bundled sounds (tools/make-sounds.py): the blip lands on the foam thud,
+// cracks spread with the shatter, and each paparazzi flash fires with a shutter click.
+const FOAM_LAND = 180;
+const FOAM_DROP = 28;
+const CRACK_SPREAD = 250;
+const PAPARAZZI_FLASHES = [0, 120, 200, 370, 450, 660, 740, 830, 1080, 1200];
+const FLASH_RISE = 25;
+const FLASH_FADE = 110;
+
+const EFFECTS = [
+    {id: 'blip', label: 'Blip', key: 'add-shortcut', sound: 'foam'},
+    {id: 'crack', label: 'Screen crack', key: 'crack-shortcut', sound: 'shatter'},
+    {id: 'paparazzi', label: 'Paparazzi', key: 'paparazzi-shortcut', sound: 'shutter'},
+    {id: 'pixels', label: 'Dead pixels', key: 'pixels-shortcut', sound: 'beep'},
 ];
-const COLORS = ['#111111ff', '#e53935ff', '#fb8c00ff', '#fdd835ff', '#43a047ff', '#1e88e5ff', '#8e24aaff', '#ffffffff'];
+const EFFECT_IDS = ['blip', 'crack', 'paparazzi', 'pixel'];
+const STICK_MODES = [
+    ['ultra', 'Over everything'],
+    ['light', 'Above windows'],
+    ['surface', 'On the wallpaper'],
+];
+const COLORS = [
+    ['#111111ff', 'Black'], ['#e53935ff', 'Red'], ['#fb8c00ff', 'Orange'], ['#fdd835ff', 'Yellow'],
+    ['#43a047ff', 'Green'], ['#1e88e5ff', 'Blue'], ['#8e24aaff', 'Purple'], ['#ffffffff', 'White'],
+];
 
 // St's CSS parser ignores #rrggbbaa, so pass colors with alpha as rgba().
 function cssColor(color) {
-    const match = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(color);
-    if (!match)
-        return color;
-    const [r, g, b, a] = match.slice(1).map(hex => parseInt(hex, 16));
-    return `rgba(${r}, ${g}, ${b}, ${(a / 255).toFixed(3)})`;
+    const [valid, rgba] = Cogl.Color.from_string(typeof color === 'string' ? color : '');
+    if (!valid)
+        return 'rgba(23, 25, 29, 0.8)';
+    return `rgba(${rgba.red}, ${rgba.green}, ${rgba.blue}, ${(rgba.alpha / 255).toFixed(3)})`;
+}
+
+function accelLabel(accel) {
+    return accel ? accel.replace(/<(\w+)>/g, '$1+').replace(/\+(\w)$/, (_match, key) => `+${key.toUpperCase()}`) : '';
+}
+
+function capitalize(text) {
+    return `${text[0].toUpperCase()}${text.slice(1)}`;
+}
+
+function seededRandom(seed) {
+    let state = seed >>> 0;
+    return () => {
+        state = (state + 0x6d2b79f5) >>> 0;
+        let t = state;
+        t = Math.imul(t ^ (t >>> 15), t | 1);
+        t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+}
+
+// A crack pattern in units of the blip's diagonal, relative to the impact point.
+// Each point carries its distance from the impact along the crack so the pattern can spread.
+function generateCrack(seed) {
+    const rand = seededRandom(seed);
+    const crack = {ix: 0.3 + rand() * 0.4, iy: 0.3 + rand() * 0.4, lines: [], maxD: 0};
+    const push = (pts, width) => {
+        crack.lines.push({pts, width});
+        crack.maxD = Math.max(crack.maxD, pts.at(-1)[2]);
+    };
+    const grow = (x, y, angle, d, length, width, depth) => {
+        const pts = [[x, y, d]];
+        let travelled = 0;
+        while (travelled < length) {
+            const step = 0.012 + rand() * 0.026;
+            angle += (rand() - 0.5) * 0.32;
+            x += Math.cos(angle) * step;
+            y += Math.sin(angle) * step;
+            travelled += step;
+            pts.push([x, y, d + travelled]);
+            if (depth < 2 && travelled > 0.05 && rand() < 0.14) {
+                grow(x, y, angle + (rand() < 0.5 ? -1 : 1) * (0.35 + rand() * 0.55), d + travelled,
+                    (length - travelled) * (0.25 + rand() * 0.4), width * 0.6, depth + 1);
+            }
+        }
+        push(pts, width);
+        return pts;
+    };
+    const count = 9 + Math.floor(rand() * 6);
+    const radials = [];
+    for (let i = 0; i < count; i++) {
+        const angle = (i / count) * Math.PI * 2 + (rand() - 0.5) * (Math.PI * 2 / count) * 0.7;
+        radials.push(grow(0, 0, angle, 0, 0.3 + rand() * 0.55, 1.5, 0));
+    }
+    // Concentric rings join neighbouring radial cracks, bowing outwards.
+    const at = (pts, r) => pts.find(([px, py]) => Math.hypot(px, py) >= r);
+    for (const ring of [0.035 + rand() * 0.02, 0.08 + rand() * 0.03, 0.15 + rand() * 0.05]) {
+        for (let i = 0; i < count; i++) {
+            if (rand() > 0.7)
+                continue;
+            const a = at(radials[i], ring), b = at(radials[(i + 1) % count], ring * (0.9 + rand() * 0.2));
+            if (!a || !b)
+                continue;
+            const mx = (a[0] + b[0]) / 2, my = (a[1] + b[1]) / 2, len = Math.hypot(mx, my) || 1;
+            const bow = ring * (0.06 + rand() * 0.08);
+            const d = Math.max(a[2], b[2]);
+            push([[a[0], a[1], d], [mx + mx / len * bow, my + my / len * bow, d + ring * 0.3],
+                [b[0], b[1], d + ring * 0.6]], 0.9);
+        }
+    }
+    // The shattered centre: short splinters around the impact.
+    for (let i = 0; i < 18; i++) {
+        const r = rand() * 0.022, a = rand() * Math.PI * 2, b = rand() * Math.PI * 2, l = 0.006 + rand() * 0.014;
+        const x = Math.cos(a) * r, y = Math.sin(a) * r;
+        push([[x, y, r], [x + Math.cos(b) * l, y + Math.sin(b) * l, r + l]], 0.7);
+    }
+    return crack;
+}
+
+// Plays the bundled Opus sounds through sound-player.js, a GStreamer helper process, so audio never
+// blocks the compositor. Falls back to pw-play while the helper starts or if it is unavailable.
+class SoundPlayer {
+    constructor(dir) {
+        this._dir = `${dir}/sounds`;
+        this._sink = 'autoaudiosink';
+        this._pending = new Map();
+        this._nextId = 1;
+        this.ready = false;
+        this.played = [];
+        this._cancellable = new Gio.Cancellable();
+        try {
+            this._helper = Gio.Subprocess.new(['gjs', '-m', `${dir}/sound-player.js`, this._dir],
+                Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_PIPE);
+            this._stdin = this._helper.get_stdin_pipe();
+            this._stdout = new Gio.DataInputStream({base_stream: this._helper.get_stdout_pipe()});
+            this._readLine();
+        } catch (e) {
+            console.warn(`Blip: sound helper unavailable, using pw-play: ${e.message}`);
+            this._helper = null;
+        }
+    }
+
+    set sink(description) {
+        this._sink = description;
+        this._send(`sink ${description}`);
+    }
+
+    get sink() {
+        return this._sink;
+    }
+
+    _send(line) {
+        if (!this._stdin)
+            return false;
+        try {
+            this._stdin.write_all(new TextEncoder().encode(`${line}\n`), null);
+            return true;
+        } catch (e) {
+            console.warn(`Blip: sound helper stopped: ${e.message}`);
+            this._stdin = null;
+            this.ready = false;
+            return false;
+        }
+    }
+
+    _readLine() {
+        this._stdout.read_line_async(GLib.PRIORITY_DEFAULT, this._cancellable, (stream, result) => {
+            let line;
+            try {
+                [line] = stream.read_line_finish_utf8(result);
+            } catch (e) {
+                return;
+            }
+            if (line === null) {
+                this.ready = false;
+                this._stdin = null;
+                return;
+            }
+            const [command, id] = line.split(' ');
+            if (command === 'ready') {
+                this.ready = true;
+                if (this._sink !== 'autoaudiosink')
+                    this._send(`sink ${this._sink}`);
+            } else if (command === 'started') {
+                this._pending.get(id)?.();
+            }
+            this._readLine();
+        });
+    }
+
+    // onStart runs once the sound is actually playing, so visuals can start in step with it.
+    play(name, onStart = null) {
+        this.played.push(name);
+        let started = false, timer = 0;
+        const id = String(this._nextId++);
+        const start = () => {
+            if (started)
+                return;
+            started = true;
+            this._pending.delete(id);
+            if (timer)
+                GLib.Source.remove(timer);
+            onStart?.();
+        };
+        if (this.ready && this._send(`play ${id} ${name}`)) {
+            this._pending.set(id, start);
+            // Never hold visuals back for long if the audio server is slow.
+            timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 250, () => {
+                timer = 0;
+                start();
+                return GLib.SOURCE_REMOVE;
+            });
+            return;
+        }
+        try {
+            Gio.Subprocess.new(['pw-play', `${this._dir}/${name}.opus`],
+                Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE);
+        } catch (e) {
+            console.warn(`Blip: cannot play ${name}: ${e.message}`);
+        }
+        start();
+    }
+
+    destroy() {
+        this._cancellable.cancel();
+        for (const start of [...this._pending.values()])
+            start();
+        try {
+            this._stdin?.close(null);
+        } catch (e) {}
+        this._stdin = null;
+        this._helper = null;
+        this.ready = false;
+    }
 }
 
 export default class BlipExtension extends Extension {
     enable() {
         this._settings = this.getSettings();
+        this._sound = new SoundPlayer(this.path);
         this._cursorTracker = global.backend.get_cursor_tracker();
         this._seat = global.stage.context.get_backend().get_default_seat();
         this._blips = [];
@@ -44,8 +266,12 @@ export default class BlipExtension extends Extension {
         this._spriteGeometry = null;
         this._hint = null;
         this._hintTimer = 0;
-        // Enter/leave events are unreliable once the cursor is hidden, so poll the position instead.
-        this._pointerWatch = PointerWatcher.getPointerWatcher().addWatch(16, (x, y) => this._syncPointer(x, y));
+        // GNOME 51 dropped PointerWatcher, and enter/leave events are unreliable once the cursor is hidden,
+        // so poll the position; _syncPointer returns at once unless a blip can hide the cursor.
+        this._pointerWatch = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 16, () => {
+            this._syncPointer();
+            return GLib.SOURCE_CONTINUE;
+        });
         const workspaceManager = global.workspace_manager;
         this._workspaceSignalIds = [
             workspaceManager.connect('active-workspace-changed', () => this._syncSurfaces()),
@@ -53,6 +279,15 @@ export default class BlipExtension extends Extension {
         ];
         // Wallpaper changes add new background actors on top; keep surface blips above them.
         this._backgroundSignalId = Main.layoutManager._backgroundGroup.connect('child-added', () => this._syncSurfaces());
+        this._monitorSignalId = Main.layoutManager.connect('monitors-changed', () => {
+            for (const blip of this._blips) {
+                this._keepOnScreen(blip.data);
+                if (blip.config)
+                    this._keepOnScreen(blip.beforeConfig);
+                this._styleBlip(blip);
+            }
+            this._save();
+        });
         this._loadBlips();
         this._indicator = new PanelMenu.Button(0.0, 'Blip', false);
         this._trayIcon = new St.Icon({
@@ -72,7 +307,12 @@ export default class BlipExtension extends Extension {
                     this._styleBlip(blip);
             }));
         }
-        this._signalIds.push(this._settings.connect('changed::default-mode', () => this._syncMenu()));
+        for (const key of ['default-mode', 'default-tint', 'sounds', ...EFFECTS.map(effect => effect.key)])
+            this._signalIds.push(this._settings.connect(`changed::${key}`, () => this._syncMenu()));
+        this._signalIds.push(this._settings.connect('changed::show-hints', () => {
+            if (!this._settings.get_boolean('show-hints'))
+                this._hint?.hide();
+        }));
         this._signalIds.push(this._settings.connect('changed::stick-mode', () => {
             for (const blip of this._blips)
                 this._attachBlip(blip);
@@ -80,13 +320,18 @@ export default class BlipExtension extends Extension {
             this._syncMenu();
         }));
         this._signalIds.push(this._settings.connect('changed::default-color', () => {
-            const latest = this._blips.at(-1);
+            const latest = this._latestBlip();
             if (latest?.data.mode === 'color') {
                 latest.data.color = this._settings.get_string('default-color');
                 this._styleBlip(latest);
                 this._save();
             }
         }));
+        this._displaySignalId = global.display.connect('restacked', () => this._syncPointer());
+        this._overviewSignalIds = [
+            Main.overview.connect('shown', () => this._syncPointer()),
+            Main.overview.connect('hidden', () => this._syncPointer()),
+        ];
         this._updateIndicator();
     }
 
@@ -95,15 +340,22 @@ export default class BlipExtension extends Extension {
         for (const id of this._signalIds)
             this._settings.disconnect(id);
         this._signalIds = [];
-        this._pointerWatch?.remove();
-        this._pointerWatch = null;
+        if (this._pointerWatch)
+            GLib.Source.remove(this._pointerWatch);
+        this._pointerWatch = 0;
         for (const id of this._workspaceSignalIds)
             global.workspace_manager.disconnect(id);
         this._workspaceSignalIds = [];
         Main.layoutManager._backgroundGroup.disconnect(this._backgroundSignalId);
-        for (const blip of this._blips)
-            this._destroyBlip(blip);
+        Main.layoutManager.disconnect(this._monitorSignalId);
+        global.display.disconnect(this._displaySignalId);
+        for (const id of this._overviewSignalIds)
+            Main.overview.disconnect(id);
+        this._overviewSignalIds = [];
+        const blips = this._blips;
         this._blips = [];
+        for (const blip of blips)
+            this._destroyBlip(blip);
         this._syncUnredirect();
         this._showPointer();
         if (this._hintTimer)
@@ -111,33 +363,57 @@ export default class BlipExtension extends Extension {
         this._hintTimer = 0;
         this._hint?.destroy();
         this._hint = null;
+        this._sound.destroy();
+        this._sound = null;
         this._indicator?.destroy();
         this._indicator = null;
+        this._addItems = null;
+        this._modeItem = null;
+        this._sliderItem = null;
+        this._sliderRow = null;
+        this._colorMenu = null;
+        this._stickMenu = null;
+        this._stickItems = null;
+        this._soundItem = null;
+        this._trayIcon = null;
+        this._hintLabel = null;
         this._seat = null;
         this._settings = null;
     }
 
     _registerKeybindings() {
-        Main.wm.addKeybinding('add-shortcut', this._settings, Meta.KeyBindingFlags.NONE,
-            Shell.ActionMode.NORMAL, () => this._addBlip());
-        Main.wm.addKeybinding('remove-shortcut', this._settings, Meta.KeyBindingFlags.NONE,
-            Shell.ActionMode.NORMAL, () => this._withPointerBlip(blip => this._removeBlip(blip)));
-        Main.wm.addKeybinding('configure-shortcut', this._settings, Meta.KeyBindingFlags.NONE,
-            Shell.ActionMode.NORMAL, () => this._withPointerBlip(blip => this._configureBlip(blip)));
+        // Shortcuts also work in the overview, where blips and dead pixels stay visible.
+        const modes = Shell.ActionMode.NORMAL | Shell.ActionMode.OVERVIEW;
+        const bind = (key, callback) => Main.wm.addKeybinding(key, this._settings, Meta.KeyBindingFlags.NONE, modes, callback);
+        for (const {id, key} of EFFECTS)
+            bind(key, () => this._addEffect(id));
+        bind('remove-shortcut', () => this._withPointerBlip(blip => this._removeBlip(blip)));
+        bind('configure-shortcut', () => this._withPointerBlip(blip => this._configureBlip(blip)));
+        bind('clear-shortcut', () => this._removeAll());
     }
 
     _unregisterKeybindings() {
-        for (const key of ['add-shortcut', 'remove-shortcut', 'configure-shortcut'])
+        for (const key of [...EFFECTS.map(effect => effect.key), 'remove-shortcut', 'configure-shortcut', 'clear-shortcut'])
             Main.wm.removeKeybinding(key);
     }
 
     _buildMenu() {
-        this._indicator.menu.addAction('Add a blip', () => this._addBlip());
-        this._indicator.menu.addAction('Remove all blips', () => this._removeAll());
-        this._indicator.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
-        this._modeItem = new PopupMenu.PopupSwitchMenuItem('Color mode', false);
+        const menu = this._indicator.menu;
+        this._addItems = new Map();
+        for (const {id, label, key} of EFFECTS) {
+            const item = new PopupMenu.PopupMenuItem(label);
+            const accel = new St.Label({style_class: 'popup-inactive-menu-item', x_expand: true,
+                x_align: Clutter.ActorAlign.END, y_align: Clutter.ActorAlign.CENTER});
+            item.add_child(accel);
+            item.connect('activate', () => this._addEffect(id));
+            menu.addMenuItem(item);
+            this._addItems.set(key, accel);
+        }
+        menu.addAction('Remove all', () => this._removeAll());
+        menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem('Blip style'));
+        this._modeItem = new PopupMenu.PopupSwitchMenuItem('Color', false);
         this._modeItem.connect('toggled', (_item, enabled) => this._setLatest('mode', enabled ? 'color' : 'glass'));
-        this._indicator.menu.addMenuItem(this._modeItem);
+        menu.addMenuItem(this._modeItem);
         this._sliderRow = new PopupMenu.PopupBaseMenuItem({activate: false});
         this._sliderRow.add_child(new St.Label({text: 'Tint', y_align: Clutter.ActorAlign.CENTER}));
         this._sliderItem = new Slider(this._settings.get_double('default-tint'));
@@ -147,18 +423,21 @@ export default class BlipExtension extends Extension {
                 this._setLatest('tint', this._sliderItem.value);
         });
         this._sliderRow.add_child(this._sliderItem);
-        this._indicator.menu.addMenuItem(this._sliderRow);
-        this._colorMenu = new PopupMenu.PopupSubMenuMenuItem('Blip color');
-        for (const color of COLORS) {
-            const item = new PopupMenu.PopupMenuItem(color);
-            item.add_child(new St.Widget({style: `background-color: ${color}; width: 14px; height: 14px; margin-left: 8px;`}));
+        menu.addMenuItem(this._sliderRow);
+        this._colorMenu = new PopupMenu.PopupSubMenuMenuItem('Color');
+        for (const [color, name] of COLORS) {
+            const item = new PopupMenu.PopupMenuItem(name);
+            item.add_child(new St.Widget({style: `background-color: ${cssColor(color)}; width: 14px; height: 14px; ` +
+                'border-radius: 7px; border: 1px solid rgba(127, 127, 127, 0.6);',
+            x_expand: true, x_align: Clutter.ActorAlign.END, y_align: Clutter.ActorAlign.CENTER}));
             item.connect('activate', () => this._setLatest('color', color));
             this._colorMenu.menu.addMenuItem(item);
         }
-        const custom = new PopupMenu.PopupMenuItem('Custom color…');
+        const custom = new PopupMenu.PopupMenuItem('Custom…');
         custom.connect('activate', () => this.openPreferences());
         this._colorMenu.menu.addMenuItem(custom);
-        this._indicator.menu.addMenuItem(this._colorMenu);
+        menu.addMenuItem(this._colorMenu);
+        menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         this._stickMenu = new PopupMenu.PopupSubMenuMenuItem('Stickiness');
         this._stickItems = new Map();
         for (const [id, label] of STICK_MODES) {
@@ -167,36 +446,83 @@ export default class BlipExtension extends Extension {
             this._stickMenu.menu.addMenuItem(item);
             this._stickItems.set(id, item);
         }
-        this._indicator.menu.addMenuItem(this._stickMenu);
-        this._indicator.menu.addAction('Advanced settings…', () => this.openPreferences());
-        this._indicator.menu.connect('open-state-changed', (_menu, open) => {
+        menu.addMenuItem(this._stickMenu);
+        this._soundItem = new PopupMenu.PopupSwitchMenuItem('Sounds', this._settings.get_boolean('sounds'));
+        this._soundItem.connect('toggled', (_item, enabled) => this._settings.set_boolean('sounds', enabled));
+        menu.addMenuItem(this._soundItem);
+        menu.addAction('Settings', () => this.openPreferences());
+        menu.connect('open-state-changed', (_menu, open) => {
             if (open)
                 this._syncMenu();
         });
     }
 
     _syncMenu() {
-        const latest = this._blips.at(-1);
-        this._modeItem.setToggleState((latest?.data.mode ?? this._settings.get_string('default-mode')) === 'color');
+        if (!this._modeItem)
+            return;
+        this._syncingMenu = true;
+        const latest = this._latestBlip();
         const mode = latest?.data.mode ?? this._settings.get_string('default-mode');
+        this._modeItem.setToggleState(mode === 'color');
         this._sliderRow.visible = mode === 'glass';
         this._colorMenu.visible = mode === 'color';
         const stickMode = this._stickMode();
         for (const [id, item] of this._stickItems)
             item.setOrnament(id === stickMode ? PopupMenu.Ornament.CHECK : PopupMenu.Ornament.NONE);
-        this._syncingMenu = true;
         this._sliderItem.value = latest?.data.tint ?? this._settings.get_double('default-tint');
+        this._soundItem.setToggleState(this._settings.get_boolean('sounds'));
+        for (const [key, label] of this._addItems)
+            label.text = accelLabel(this._settings.get_strv(key)[0]);
         this._syncingMenu = false;
     }
 
+    _latestBlip() {
+        return this._blips.findLast(blip => blip.data.effect === 'blip');
+    }
+
     _loadBlips() {
-        let saved = [];
-        try { saved = JSON.parse(this._settings.get_string('blips')); } catch (e) { logError(e, 'Could not read Blip data'); }
+        if (this._saving)
+            return;
+        let saved;
+        try {
+            saved = JSON.parse(this._settings.get_string('blips'));
+            if (!Array.isArray(saved))
+                throw new Error('Saved blips must be an array');
+        } catch (e) {
+            console.warn(`Could not read Blip data: ${e.message}`);
+            return;
+        }
+        const ids = new Set();
+        saved = saved.filter(data => {
+            if (!data || typeof data.id !== 'string' || !data.id || ids.has(data.id) ||
+                !['x', 'y', 'width', 'height'].every(key => Number.isFinite(data[key])) ||
+                data.width <= 0 || data.height <= 0)
+                return false;
+            ids.add(data.id);
+            data.effect = EFFECT_IDS.includes(data.effect) ? data.effect : 'blip';
+            data.mode = data.mode === 'color' ? 'color' : 'glass';
+            data.color = cssColor(data.color);
+            data.tint = Number.isFinite(data.tint) ? Math.max(0.05, Math.min(1, data.tint)) : 0.78;
+            data.seed = Number.isInteger(data.seed) ? data.seed : Math.floor(Math.random() * 2 ** 31);
+            data.workspace = Number.isInteger(data.workspace)
+                ? Math.max(0, Math.min(global.workspace_manager.n_workspaces - 1, data.workspace))
+                : global.workspace_manager.get_active_workspace_index();
+            this._keepOnScreen(data);
+            return true;
+        });
         const old = new Map(this._blips.map(blip => [blip.data.id, blip]));
         this._blips = saved.map(data => {
             const existing = old.get(data.id);
-            if (existing) {
+            if (existing && existing.data.effect === data.effect) {
+                if (existing.config) {
+                    this._releaseGrab(existing);
+                    existing.config = false;
+                    existing.isNew = false;
+                    existing.drag = null;
+                }
                 existing.data = data;
+                existing.crack = null;
+                this._attachBlip(existing);
                 this._styleBlip(existing);
                 old.delete(data.id);
                 return existing;
@@ -209,71 +535,288 @@ export default class BlipExtension extends Extension {
         this._syncUnredirect();
         this._updateIndicator();
         this._syncPointer();
+        this._syncMenu();
     }
 
     _save() {
-        this._settings.set_string('blips', JSON.stringify(this._blips.map(blip => blip.data)));
+        // Keep drafts and uncommitted moves out of persistent settings.
+        const saved = this._blips.filter(blip => !blip.isNew)
+            .map(blip => blip.config ? blip.beforeConfig : blip.data);
+        this._saving = true;
+        try {
+            this._settings.set_string('blips', JSON.stringify(saved));
+        } finally {
+            this._saving = false;
+        }
         this._updateIndicator();
     }
 
-    _addBlip() {
-        const [x, y, width, height] = this._newGeometry();
-        const mode = this._settings.get_string('default-mode');
-        const data = {
+    _playSound(name, onStart) {
+        if (this._settings.get_boolean('sounds'))
+            this._sound.play(name, onStart);
+        else
+            onStart?.();
+    }
+
+    _newData(effect, geometry) {
+        return {
             id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
-            x, y, width, height, mode,
+            effect, ...geometry,
+            mode: this._settings.get_string('default-mode'),
             color: this._settings.get_string('default-color'),
             tint: this._settings.get_double('default-tint'),
+            seed: Math.floor(Math.random() * 2 ** 31),
             workspace: global.workspace_manager.get_active_workspace_index(),
         };
-        const blip = this._createBlip(data);
+    }
+
+    _addBlip() {
+        return this._addEffect('blip');
+    }
+
+    _addEffect(effect) {
+        if (effect === 'pixels')
+            return this._addPixels();
+        const [x, y, width, height] = this._newGeometry(effect);
+        const blip = this._createBlip(this._newData(effect, {x, y, width, height}));
         blip.isNew = true;
         this._blips.push(blip);
         this._syncUnredirect();
-        this._save();
+        // Hold the art back until its sound starts, then run the entrance in step with it.
+        if (effect === 'blip')
+            blip.body.opacity = 0;
+        else
+            blip.art.visible = false;
         this._configureBlip(blip);
+        this._updateIndicator();
+        if (!this._blips.includes(blip))
+            return null;
+        this._playSound(EFFECTS.find(e => e.id === effect).sound, () => {
+            if (!this._blips.includes(blip))
+                return;
+            if (effect === 'blip')
+                this._dropIn(blip);
+            else if (effect === 'crack')
+                this._spreadCrack(blip);
+            else
+                this._startBurst(blip);
+        });
+        return blip;
     }
 
-    _newGeometry() {
-        const [screenWidth, screenHeight] = global.display.get_size();
-        let width = Math.min(this._settings.get_int('default-width'), screenWidth);
-        let height = Math.min(this._settings.get_int('default-height'), screenHeight);
+    _addPixels() {
+        const monitor = Main.layoutManager.currentMonitor ?? Main.layoutManager.primaryMonitor;
+        const margin = 24;
+        const added = [];
+        for (let i = 0; i < PIXEL_BATCH; i++) {
+            const data = this._newData('pixel', {
+                x: monitor.x + margin + Math.floor(Math.random() * Math.max(1, monitor.width - 2 * margin)),
+                y: monitor.y + margin + Math.floor(Math.random() * Math.max(1, monitor.height - 2 * margin)),
+                width: PIXEL_SIZE, height: PIXEL_SIZE,
+            });
+            data.color = PIXEL_COLORS[Math.floor(Math.random() * PIXEL_COLORS.length)];
+            const blip = this._createBlip(data);
+            blip.body.opacity = 0;
+            this._blips.push(blip);
+            added.push(blip);
+        }
+        this._syncUnredirect();
+        this._save();
+        // Each pixel dies with its own soft beep.
+        added.forEach((blip, i) => {
+            const reveal = () => this._playSound('beep', () => {
+                if (this._blips.includes(blip))
+                    blip.body.opacity = 255;
+            });
+            if (i === 0) {
+                reveal();
+                return;
+            }
+            blip.revealTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, i * PIXEL_STAGGER, () => {
+                blip.revealTimer = 0;
+                reveal();
+                return GLib.SOURCE_REMOVE;
+            });
+        });
+        this._showHint(`Dead pixels added · ${this._clickName(this._settings.get_int('remove-clicks'))} one to remove it`);
+        return added;
+    }
+
+    _dropIn(blip) {
+        const {body} = blip;
+        body.remove_all_transitions();
+        body.set_pivot_point(0.5, 1);
+        body.translation_y = -FOAM_DROP;
+        body.opacity = 0;
+        body.ease({
+            translation_y: 0, opacity: 255, duration: FOAM_LAND, mode: Clutter.AnimationMode.EASE_IN_QUAD,
+            onComplete: () => {
+                body.scale_y = 0.96;
+                body.ease({scale_y: 1, duration: 240, mode: Clutter.AnimationMode.EASE_OUT_BACK});
+            },
+        });
+    }
+
+    _runTimeline(blip, duration, onFrame, onDone) {
+        blip.timeline?.stop();
+        const timeline = new Clutter.Timeline({actor: blip.art, duration});
+        timeline.connect('new-frame', (_timeline, elapsed) => onFrame(elapsed));
+        timeline.connect('stopped', (_timeline, finished) => {
+            if (blip.timeline === timeline)
+                blip.timeline = null;
+            if (finished)
+                onDone();
+        });
+        blip.timeline = timeline;
+        timeline.start();
+    }
+
+    _spreadCrack(blip) {
+        blip.art.visible = true;
+        blip.crackProgress = 0;
+        blip.art.queue_repaint();
+        this._runTimeline(blip, CRACK_SPREAD, elapsed => {
+            blip.crackProgress = Math.min(1, elapsed / CRACK_SPREAD);
+            blip.art.queue_repaint();
+        }, () => {
+            blip.crackProgress = 1;
+            blip.art.queue_repaint();
+        });
+    }
+
+    _startBurst(blip) {
+        if (blip.burstTimer) {
+            GLib.Source.remove(blip.burstTimer);
+            blip.burstTimer = 0;
+        }
+        blip.art.visible = true;
+        blip.flashes = [];
+        let next = 0;
+        this._runTimeline(blip, PAPARAZZI_FLASHES.at(-1) + FLASH_RISE + FLASH_FADE * 4, elapsed => {
+            const now = GLib.get_monotonic_time() / 1000;
+            while (next < PAPARAZZI_FLASHES.length && PAPARAZZI_FLASHES[next] <= elapsed) {
+                blip.flashes.push({x: 0.08 + Math.random() * 0.84, y: 0.12 + Math.random() * 0.8,
+                    size: 0.6 + Math.random() * 0.6, start: now - (elapsed - PAPARAZZI_FLASHES[next])});
+                next++;
+            }
+            blip.art.queue_repaint();
+        }, () => {
+            blip.flashes = [];
+            blip.art.queue_repaint();
+            // The crowd keeps shooting now and then, silently.
+            this._startBurstLater(blip, 5000 + Math.floor(Math.random() * 9000));
+        });
+    }
+
+    _startBurstLater(blip, delay) {
+        if (blip.burstTimer)
+            GLib.Source.remove(blip.burstTimer);
+        blip.burstTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, delay, () => {
+            blip.burstTimer = 0;
+            if (blip.art.is_mapped() && !blip.timeline)
+                this._startBurst(blip);
+            else
+                this._startBurstLater(blip, 2000);
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _newGeometry(effect) {
+        const monitor = Main.layoutManager.currentMonitor ?? Main.layoutManager.primaryMonitor;
+        const {width: screenWidth, height: screenHeight} = monitor;
+        let width, height;
+        if (effect === 'crack') {
+            width = Math.round(screenWidth * 0.42);
+            height = Math.round(screenHeight * 0.5);
+        } else if (effect === 'paparazzi') {
+            width = Math.round(screenWidth * 0.5);
+            height = Math.round(screenHeight * 0.45);
+        } else {
+            width = this._settings.get_int('default-width');
+            height = this._settings.get_int('default-height');
+        }
+        width = Math.min(width, screenWidth);
+        height = Math.min(height, screenHeight);
         let x = Math.floor((screenWidth - width) / 2);
         let y = Math.floor((screenHeight - height) / 2);
         const place = this._settings.get_string('default-position');
-        if (place === 'full-screen') { x = 0; y = 0; width = screenWidth; height = screenHeight; }
-        else if (place === 'last' && this._blips.length) {
-            const last = this._blips.at(-1).data;
-            ({x, y, width, height} = last);
+        const last = this._blips.findLast(blip => blip.data.effect === effect);
+        if (place === 'full-screen') {
+            x = 0; y = 0; width = screenWidth; height = screenHeight;
+        } else if (place === 'last' && last) {
+            ({x, y, width, height} = last.data);
         } else if (place === 'random') {
-            width = Math.max(80, Math.floor(screenWidth * (0.2 + Math.random() * 0.45)));
-            height = Math.max(80, Math.floor(screenHeight * (0.2 + Math.random() * 0.45)));
+            width = Math.max(MIN_SIZE, Math.floor(screenWidth * (0.2 + Math.random() * 0.45)));
+            height = Math.max(MIN_SIZE, Math.floor(screenHeight * (0.2 + Math.random() * 0.45)));
             x = Math.floor(Math.random() * Math.max(1, screenWidth - width));
             y = Math.floor(Math.random() * Math.max(1, screenHeight - height));
         }
-        return [x, y, width, height];
+        if (place !== 'last' || !last) {
+            x += monitor.x;
+            y += monitor.y;
+        }
+        const data = {x, y, width, height, effect};
+        this._keepOnScreen(data);
+        return [data.x, data.y, data.width, data.height];
+    }
+
+    _keepOnScreen(data) {
+        const monitors = Main.layoutManager.monitors;
+        if (!monitors.length)
+            return;
+        const min = data.effect === 'pixel' ? PIXEL_SIZE : MIN_SIZE;
+        const overlap = monitor => Math.max(0, Math.min(data.x + data.width, monitor.x + monitor.width) - Math.max(data.x, monitor.x)) *
+            Math.max(0, Math.min(data.y + data.height, monitor.y + monitor.height) - Math.max(data.y, monitor.y));
+        const monitor = monitors.reduce((best, candidate) => overlap(candidate) > overlap(best) ? candidate : best,
+            Main.layoutManager.primaryMonitor ?? monitors[0]);
+        // Preserve intentional spans across monitors, but recover inaccessible overlays after unplugging a display.
+        const maxX = Math.max(...monitors.map(m => m.x + m.width));
+        const maxY = Math.max(...monitors.map(m => m.y + m.height));
+        const minX = Math.min(...monitors.map(m => m.x));
+        const minY = Math.min(...monitors.map(m => m.y));
+        if (data.effect === 'pixel') {
+            data.width = data.height = PIXEL_SIZE;
+        } else {
+            data.width = Math.round(Math.max(min, Math.min(data.width, maxX - minX)));
+            data.height = Math.round(Math.max(min, Math.min(data.height, maxY - minY)));
+        }
+        if (overlap(monitor) < Math.min(min, data.width) * Math.min(min, data.height)) {
+            data.x = monitor.x + Math.max(0, Math.floor((monitor.width - data.width) / 2));
+            data.y = monitor.y + Math.max(0, Math.floor((monitor.height - data.height) / 2));
+        }
+        data.x = Math.round(Math.max(minX, Math.min(data.x, maxX - data.width)));
+        data.y = Math.round(Math.max(minY, Math.min(data.y, maxY - data.height)));
     }
 
     _createBlip(data) {
-        // The outer actor catches input, including a cursor-sized margin when partial cover counts as a click;
-        // the body inside it is what you see.
+        // The outer actor catches input, including a cursor-sized margin when partial cover counts as a click
+        // and a wider one around dead pixels; the body inside it is what you see.
         const actor = new St.Widget({reactive: true, can_focus: true});
         const body = new St.Widget({style_class: 'blip-overlay', layout_manager: new Clutter.BinLayout()});
         actor.add_child(body);
-        const blip = {data, actor, body, clickCount: 0, clickTimer: 0, config: false, drag: null, grab: null};
+        const blip = {data, actor, body, clickCount: 0, clickTimer: 0, config: false, drag: null, grab: null,
+            art: null, crack: null, crackProgress: 1, flashes: [], timeline: null, burstTimer: 0, revealTimer: 0};
+        if (data.effect === 'crack' || data.effect === 'paparazzi') {
+            blip.art = new St.DrawingArea({x_expand: true, y_expand: true});
+            blip.art.connect('repaint', area => this._paint(blip, area));
+            body.add_child(blip.art);
+        }
         // Placement guides, shown only while the blip is being configured.
-        blip.guides = [new St.Label({
-            text: 'Hold the middle to drag · Drag edges to resize\nEnter or Ready to place · Esc to cancel',
-            style: 'color: white; background-color: rgba(0, 0, 0, 0.6); padding: 6px 10px; border-radius: 12px; text-align: center;',
-            x_expand: true, y_expand: true, x_align: Clutter.ActorAlign.CENTER, y_align: Clutter.ActorAlign.CENTER,
-        })];
-        const {START, END} = Clutter.ActorAlign;
-        for (const x_align of [START, END]) {
-            for (const y_align of [START, END]) {
-                blip.guides.push(new St.Widget({style_class: 'screenshot-ui-area-selector-handle',
-                    x_expand: true, y_expand: true, x_align, y_align,
-                    translation_x: x_align === START ? -HANDLE_REACH : HANDLE_REACH,
-                    translation_y: y_align === START ? -HANDLE_REACH : HANDLE_REACH}));
+        blip.guides = [];
+        if (data.effect !== 'pixel') {
+            blip.guides.push(new St.Label({
+                text: 'Hold the middle to drag · Drag edges to resize\nEnter or Ready to place · Esc to cancel',
+                style: 'color: white; background-color: rgba(0, 0, 0, 0.6); padding: 6px 10px; border-radius: 12px; text-align: center;',
+                x_expand: true, y_expand: true, x_align: Clutter.ActorAlign.CENTER, y_align: Clutter.ActorAlign.CENTER,
+            }));
+            const {START, END} = Clutter.ActorAlign;
+            for (const x_align of [START, END]) {
+                for (const y_align of [START, END]) {
+                    blip.guides.push(new St.Widget({style_class: 'screenshot-ui-area-selector-handle',
+                        x_expand: true, y_expand: true, x_align, y_align,
+                        translation_x: x_align === START ? -HANDLE_REACH : HANDLE_REACH,
+                        translation_y: y_align === START ? -HANDLE_REACH : HANDLE_REACH}));
+                }
             }
         }
         for (const guide of blip.guides)
@@ -291,9 +834,104 @@ export default class BlipExtension extends Extension {
         actor.connect('button-release-event', (_actor, event) => this._pointerUp(blip, event));
         actor.connect('motion-event', (_actor, event) => this._pointerMove(blip, event));
         actor.connect('key-press-event', (_actor, event) => this._keyPress(blip, event));
+        actor.connect('notify::visible', () => this._syncPointer());
         this._attachBlip(blip);
         this._styleBlip(blip);
+        if (data.effect === 'paparazzi')
+            this._startBurstLater(blip, 3000 + Math.floor(Math.random() * 5000));
         return blip;
+    }
+
+    _paint(blip, area) {
+        const cr = area.get_context();
+        const [width, height] = area.get_surface_size();
+        try {
+            cr.rectangle(0, 0, width, height);
+            cr.clip();
+            if (blip.data.effect === 'crack')
+                this._paintCrack(blip, cr, width, height);
+            else
+                this._paintFlashes(blip, cr, width, height);
+        } finally {
+            cr.$dispose();
+        }
+    }
+
+    _paintCrack(blip, cr, width, height) {
+        blip.crack ??= generateCrack(blip.data.seed);
+        const {crack} = blip;
+        const size = Math.hypot(width, height);
+        const ox = crack.ix * width, oy = crack.iy * height;
+        const limit = blip.crackProgress * crack.maxD;
+        const glow = new Cairo.RadialGradient(ox, oy, 0, ox, oy, size * 0.05);
+        glow.addColorStopRGBA(0, 1, 1, 1, 0.4 * blip.crackProgress);
+        glow.addColorStopRGBA(1, 1, 1, 1, 0);
+        cr.setSource(glow);
+        cr.arc(ox, oy, size * 0.05, 0, Math.PI * 2);
+        cr.fill();
+        cr.setLineCap(Cairo.LineCap.ROUND);
+        cr.setLineJoin(Cairo.LineJoin.ROUND);
+        // A dark shadow under a bright edge reads as cracked glass on light and dark content alike.
+        for (const [dx, rgba, scale] of [[0.8, [0, 0, 0, 0.55], 2.2], [0, [1, 1, 1, 0.92], 1]]) {
+            cr.setSourceRGBA(...rgba);
+            for (const {pts, width: lineWidth} of crack.lines) {
+                if (pts[0][2] > limit)
+                    continue;
+                cr.setLineWidth(Math.max(0.6, lineWidth * scale));
+                cr.moveTo(ox + pts[0][0] * size + dx, oy + pts[0][1] * size + dx);
+                for (let i = 1; i < pts.length; i++) {
+                    const [px, py, d] = pts[i];
+                    if (d > limit) {
+                        const [qx, qy, qd] = pts[i - 1];
+                        const t = (limit - qd) / (d - qd);
+                        cr.lineTo(ox + (qx + (px - qx) * t) * size + dx, oy + (qy + (py - qy) * t) * size + dx);
+                        break;
+                    }
+                    cr.lineTo(ox + px * size + dx, oy + py * size + dx);
+                }
+                cr.stroke();
+            }
+        }
+    }
+
+    _paintFlashes(blip, cr, width, height) {
+        const now = GLib.get_monotonic_time() / 1000;
+        const scale = Math.min(width, height) / 3;
+        const lit = blip.flashes.map(flash => {
+            const age = now - flash.start;
+            const level = age < FLASH_RISE ? Math.max(0, age / FLASH_RISE) : Math.exp(-(age - FLASH_RISE) / FLASH_FADE);
+            return {...flash, level};
+        }).filter(flash => flash.level > 0.01);
+        // Each flash lights up the whole scene for an instant.
+        const wash = Math.max(0, ...lit.map(flash => flash.level));
+        if (wash) {
+            cr.setSourceRGBA(1, 1, 1, 0.3 * wash * wash);
+            cr.paint();
+        }
+        for (const {x, y, size, level} of lit) {
+            const cx = x * width, cy = y * height, r = size * scale;
+            const core = new Cairo.RadialGradient(cx, cy, 0, cx, cy, r);
+            core.addColorStopRGBA(0, 1, 1, 1, level);
+            core.addColorStopRGBA(0.12, 1, 1, 1, 0.95 * level);
+            core.addColorStopRGBA(0.4, 0.82, 0.9, 1, 0.35 * level);
+            core.addColorStopRGBA(1, 0.82, 0.9, 1, 0);
+            cr.setSource(core);
+            cr.arc(cx, cy, r, 0, Math.PI * 2);
+            cr.fill();
+            // Star spikes like a flash caught by a lens.
+            for (const [ax, ay, length, lineWidth] of [[1, 0, 2.2, 2], [0, 1, 1.6, 2], [0.7, 0.7, 0.9, 1.2], [0.7, -0.7, 0.9, 1.2]]) {
+                const ex = ax * r * length, ey = ay * r * length;
+                const spike = new Cairo.LinearGradient(cx - ex, cy - ey, cx + ex, cy + ey);
+                spike.addColorStopRGBA(0, 1, 1, 1, 0);
+                spike.addColorStopRGBA(0.5, 1, 1, 1, 0.9 * level);
+                spike.addColorStopRGBA(1, 1, 1, 1, 0);
+                cr.setSource(spike);
+                cr.setLineWidth(lineWidth);
+                cr.moveTo(cx - ex, cy - ey);
+                cr.lineTo(cx + ex, cy + ey);
+                cr.stroke();
+            }
+        }
     }
 
     _stickMode() {
@@ -303,7 +941,8 @@ export default class BlipExtension extends Extension {
 
     _attachBlip(blip) {
         // Blips being placed float on top so they stay visible whatever their mode.
-        const layer = blip.config ? 'ultra' : this._stickMode();
+        // Dead pixels are part of the screen, so they are always over everything.
+        const layer = blip.config || blip.data.effect === 'pixel' ? 'ultra' : this._stickMode();
         if (blip.layer !== layer) {
             this._detachBlip(blip);
             blip.actor.visible = true;
@@ -336,6 +975,7 @@ export default class BlipExtension extends Extension {
             group.set_child_above_sibling(blip.actor, null);
             blip.actor.visible = (blip.data.workspace ?? active) === active;
         }
+        this._syncPointer();
     }
 
     _onWorkspaceRemoved(index) {
@@ -363,40 +1003,71 @@ export default class BlipExtension extends Extension {
         this._unredirectDisabled = wanted;
     }
 
+    _margins(blip) {
+        // A hotspot anywhere in this margin means part of the cursor overlaps the blip.
+        let margins = [0, 0, 0, 0];
+        if (blip.data.effect === 'blip' && this._settings.get_string('click-area') === 'partial' && !blip.config &&
+            this._spriteGeometry) {
+            const [hotX, hotY, width, height] = this._spriteGeometry;
+            margins = [width - hotX, height - hotY, hotX, hotY];
+        }
+        if (blip.data.effect === 'pixel')
+            margins = margins.map(m => Math.max(m, PIXEL_REACH));
+        return margins;
+    }
+
     _styleBlip(blip) {
         const {data, actor, body} = blip;
-        // A hotspot anywhere in this margin means part of the cursor overlaps the blip.
-        let [left, top, right, bottom] = [0, 0, 0, 0];
-        if (this._settings.get_string('click-area') === 'partial' && !blip.config && this._spriteGeometry) {
-            const [hotX, hotY, width, height] = this._spriteGeometry;
-            [left, top, right, bottom] = [width - hotX, height - hotY, hotX, hotY];
-        }
+        const [left, top, right, bottom] = this._margins(blip);
         actor.set_position(data.x - left, data.y - top);
         actor.set_size(data.width + left + right, data.height + top + bottom);
         body.set_position(left, top);
         body.set_size(data.width, data.height);
         const radius = this._settings.get_int('corner-radius');
-        // Ease the tint so most of the slider is spent on the dark end; the top is still solid black.
-        const background = data.mode === 'color' ? cssColor(data.color) : `rgba(0, 0, 0, ${1 - (1 - data.tint) ** 2})`;
-        body.set_style(`background-color: ${background}; border-radius: ${radius}px;` +
-            (blip.config ? ' border: 2px solid white;' : ''));
+        let style;
+        if (data.effect === 'pixel') {
+            style = `background-color: ${cssColor(data.color)};`;
+            // A ring shows the tiny pixel while it is being moved.
+            actor.set_style(blip.config
+                ? `background-color: rgba(255, 255, 255, 0.12); border: 1px solid rgba(255, 255, 255, 0.85); border-radius: ${PIXEL_REACH * 2}px;`
+                : null);
+        } else if (data.effect === 'crack') {
+            style = 'background-color: rgba(255, 255, 255, 0.02);';
+        } else if (data.effect === 'paparazzi') {
+            style = `background-color: rgba(8, 9, 12, 0.28); border-radius: ${radius}px;`;
+        } else {
+            // Ease the tint so most of the slider is spent on the dark end; the top is still solid black.
+            const background = data.mode === 'color' ? cssColor(data.color) : `rgba(0, 0, 0, ${1 - (1 - data.tint) ** 2})`;
+            style = `background-color: ${background}; border-radius: ${radius}px;`;
+        }
+        if (blip.config && data.effect !== 'pixel')
+            style += ' border: 2px solid white;';
+        body.set_style(style);
         for (const guide of blip.guides)
             guide.visible = blip.config;
         blip.ready.visible = blip.config;
         if (blip.config) {
             const [, readyWidth] = blip.ready.get_preferred_width(-1);
             const [, readyHeight] = blip.ready.get_preferred_height(readyWidth);
-            // Above the top edge, or just inside it when the blip touches the top of the screen.
-            const above = data.y - readyHeight - READY_GAP - HANDLE_REACH >= 0;
+            const reach = data.effect === 'pixel' ? PIXEL_REACH : HANDLE_REACH;
+            // Above the top edge, or below it when the blip touches the top of the screen.
+            const above = data.y - readyHeight - READY_GAP - reach >= 0;
+            const below = data.effect === 'pixel' ? top + data.height + reach + READY_GAP : top + HANDLE_SIZE + READY_GAP;
             blip.ready.set_position(Math.floor(left + (data.width - readyWidth) / 2),
-                above ? top - readyHeight - READY_GAP - HANDLE_REACH : top + HANDLE_SIZE + READY_GAP);
+                above ? top - readyHeight - READY_GAP - reach : below);
         }
     }
 
     _destroyBlip(blip) {
         this._releaseGrab(blip);
-        if (blip.clickTimer)
-            GLib.Source.remove(blip.clickTimer);
+        for (const timer of ['clickTimer', 'burstTimer', 'revealTimer']) {
+            if (blip[timer])
+                GLib.Source.remove(blip[timer]);
+            blip[timer] = 0;
+        }
+        const {timeline} = blip;
+        blip.timeline = null;
+        timeline?.stop();
         this._detachBlip(blip);
         blip.actor.destroy();
     }
@@ -434,9 +1105,13 @@ export default class BlipExtension extends Extension {
 
     _zoneAt(blip, x, y) {
         const {data} = blip;
-        if (x < data.x - HANDLE_REACH || y < data.y - HANDLE_REACH ||
-            x >= data.x + data.width + HANDLE_REACH || y >= data.y + data.height + HANDLE_REACH)
+        const reach = data.effect === 'pixel' ? PIXEL_REACH : HANDLE_REACH;
+        if (x < data.x - reach || y < data.y - reach ||
+            x >= data.x + data.width + reach || y >= data.y + data.height + reach)
             return null;
+        // Dead pixels only move.
+        if (data.effect === 'pixel')
+            return {right: false, left: false, bottom: false, top: false};
         const localX = x - data.x, localY = y - data.y;
         return {
             right: localX > data.width - HANDLE_SIZE,
@@ -480,16 +1155,16 @@ export default class BlipExtension extends Extension {
         const dx = x - blip.drag.x, dy = y - blip.drag.y;
         if (blip.drag.resize) {
             if (blip.drag.right)
-                blip.data.width = Math.max(80, blip.drag.startW + dx);
+                blip.data.width = Math.max(MIN_SIZE, blip.drag.startW + dx);
             if (blip.drag.left) {
-                const width = Math.max(80, blip.drag.startW - dx);
+                const width = Math.max(MIN_SIZE, blip.drag.startW - dx);
                 blip.data.x = blip.drag.startX + blip.drag.startW - width;
                 blip.data.width = width;
             }
             if (blip.drag.bottom)
-                blip.data.height = Math.max(80, blip.drag.startH + dy);
+                blip.data.height = Math.max(MIN_SIZE, blip.drag.startH + dy);
             if (blip.drag.top) {
-                const height = Math.max(80, blip.drag.startH - dy);
+                const height = Math.max(MIN_SIZE, blip.drag.startH - dy);
                 blip.data.y = blip.drag.startY + blip.drag.startH - height;
                 blip.data.height = height;
             }
@@ -502,20 +1177,22 @@ export default class BlipExtension extends Extension {
     }
 
     _pointerUp(blip, event) {
+        if (event.get_button() !== 1)
+            return Clutter.EVENT_STOP;
         blip.drag = null;
         const [x, y] = event.get_coords();
         if (blip.config) {
             const readyClicked = blip.readyPressed && this._overReady(blip, x, y);
             blip.readyPressed = false;
-            if (readyClicked && event.get_button() === 1)
+            if (readyClicked)
                 this._commitConfig(blip);
             else
                 blip.actor.set_cursor_type(this._hoverCursor(blip, x, y));
             return Clutter.EVENT_STOP;
         }
-        if (event.get_button() !== 1)
-            return Clutter.EVENT_STOP;
-        if (this._settings.get_string('click-area') === 'full' && !this._cursorInside(blip, x, y)) {
+        // Only the blip itself asks for the whole cursor inside; effects take any click on them.
+        if (blip.data.effect === 'blip' && this._settings.get_string('click-area') === 'full' &&
+            !this._cursorInside(blip, x, y)) {
             this._showHint('Move the whole cursor inside the blip to click it');
             return Clutter.EVENT_STOP;
         }
@@ -540,26 +1217,39 @@ export default class BlipExtension extends Extension {
             GLib.Source.remove(blip.clickTimer);
             blip.clickTimer = 0;
         }
-        const count = blip.clickCount;
-        if (count >= this._settings.get_int('configure-clicks')) {
+        const remove = this._settings.get_int('remove-clicks');
+        const configure = this._settings.get_int('configure-clicks');
+        const act = () => {
+            const count = blip.clickCount;
             blip.clickCount = 0;
-            this._configureBlip(blip);
+            blip.clickTimer = 0;
+            if (count === configure)
+                this._configureBlip(blip);
+            else if (count === remove)
+                this._removeBlip(blip);
+        };
+        if (blip.clickCount >= Math.max(remove, configure)) {
+            act();
         } else {
             blip.clickTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT,
                 this._settings.get_int('click-timeout'), () => {
-                    const shouldRemove = blip.clickCount >= this._settings.get_int('remove-clicks');
-                    blip.clickCount = 0;
-                    blip.clickTimer = 0;
-                    if (shouldRemove)
-                        this._removeBlip(blip);
+                    act();
                     return GLib.SOURCE_REMOVE;
                 });
         }
     }
 
+    _name(blip) {
+        return {blip: 'blip', crack: 'crack', paparazzi: 'paparazzi', pixel: 'dead pixel'}[blip.data.effect];
+    }
+
     _configureBlip(blip) {
         if (!blip || blip.config)
             return;
+        for (const other of [...this._blips]) {
+            if (other.config)
+                this._cancelConfig(other);
+        }
         if (blip.clickTimer) {
             GLib.Source.remove(blip.clickTimer);
             blip.clickTimer = 0;
@@ -569,43 +1259,58 @@ export default class BlipExtension extends Extension {
         blip.beforeConfig = {...blip.data};
         this._attachBlip(blip);
         // A modal grab delivers keys and drags that leave the blip to it.
-        blip.grab = Main.pushModal(blip.actor, {actionMode: Shell.ActionMode.POPUP});
+        const grab = Main.pushModal(blip.actor, {actionMode: Shell.ActionMode.POPUP});
+        blip.grab = grab;
+        // GNOME 51 wraps the grab, so look for the seat state on either object.
+        const seatState = (grab.get_seat_state ?? grab.grab?.get_seat_state)?.call(grab.get_seat_state ? grab : grab.grab);
+        if (seatState !== undefined && (seatState & Clutter.GrabState.KEYBOARD) === 0) {
+            // Another grab holds the keyboard, so Enter and Escape could never reach the blip.
+            this._cancelConfig(blip);
+            this._showHint('Close the open menu or dialog, then try again');
+            return;
+        }
         blip.actor.grab_key_focus();
         const [x, y] = global.get_pointer();
         blip.actor.set_cursor_type(this._hoverCursor(blip, x, y));
         this._styleBlip(blip);
         this._syncPointer();
+        const name = this._name(blip);
         this._showHint(blip.isNew
-            ? 'Placing blip · Enter or Ready to place · Esc to cancel'
-            : 'Moving blip · Enter or Ready to place · Esc to undo');
+            ? `Placing ${name} · Enter or Ready to place · Esc to cancel`
+            : `Moving ${name} · Enter or Ready to place · Esc to undo`);
     }
 
     _commitConfig(blip) {
+        if (!blip.config)
+            return;
         this._releaseGrab(blip);
         blip.config = false;
         blip.drag = null;
         blip.isNew = false;
         blip.data.workspace = global.workspace_manager.get_active_workspace_index();
+        this._keepOnScreen(blip.data);
         this._attachBlip(blip);
         this._styleBlip(blip);
         this._save();
         this._syncPointer();
-        this._showHint(`Blip placed · ${this._gestureHint()}`);
+        this._showHint(`${capitalize(this._name(blip))} placed · ${this._gestureHint()}`);
     }
 
     _cancelConfig(blip) {
+        if (!blip.config)
+            return;
         this._releaseGrab(blip);
         blip.config = false;
         blip.drag = null;
         if (blip.isNew) {
-            this._removeBlip(blip, 'Blip discarded');
+            this._removeBlip(blip, `${capitalize(this._name(blip))} discarded`);
             return;
         }
         blip.data = blip.beforeConfig;
         this._attachBlip(blip);
         this._styleBlip(blip);
         this._syncPointer();
-        this._showHint(`Blip unchanged · ${this._gestureHint()}`);
+        this._showHint(`Unchanged · ${this._gestureHint()}`);
     }
 
     _releaseGrab(blip) {
@@ -617,6 +1322,9 @@ export default class BlipExtension extends Extension {
     }
 
     _syncPointer(x, y) {
+        // Only blips hide the cursor; effects keep it visible so you can aim at them.
+        if (!this._pointerHidden && !this._blips.some(blip => blip.data.effect === 'blip'))
+            return;
         if (x === undefined)
             [x, y] = global.get_pointer();
         if (this._cursorTouchesBlip(x, y))
@@ -626,9 +1334,11 @@ export default class BlipExtension extends Extension {
     }
 
     _cursorTouchesBlip(x, y) {
+        if (this._blips.some(blip => blip.config))
+            return false;
         const [left, top, width, height] = this._cursorRect(x, y);
         for (const blip of this._blips) {
-            if (blip.config || !blip.actor.is_mapped())
+            if (blip.config || blip.data.effect !== 'blip' || !blip.actor.is_mapped())
                 continue;
             const {data} = blip;
             const x1 = Math.max(left, data.x), y1 = Math.max(top, data.y);
@@ -689,25 +1399,30 @@ export default class BlipExtension extends Extension {
         this._pointerHidden = false;
     }
 
-    _removeBlip(blip, hint = `Blip removed${this._addHint()}`) {
+    _removeBlip(blip, hint = null) {
         const index = this._blips.indexOf(blip);
         if (index < 0) return;
+        hint ??= `${capitalize(this._name(blip))} removed${this._addHint()}`;
         this._blips.splice(index, 1);
         this._destroyBlip(blip);
         this._syncUnredirect();
         this._save();
         this._syncPointer();
+        this._playSound('poof');
         this._showHint(hint);
     }
 
     _removeAll() {
-        for (const blip of this._blips)
-            this._destroyBlip(blip);
+        const blips = this._blips;
         this._blips = [];
+        for (const blip of blips)
+            this._destroyBlip(blip);
         this._syncUnredirect();
         this._save();
         this._syncPointer();
-        this._showHint(`All blips removed${this._addHint()}`);
+        if (blips.length)
+            this._playSound('poof');
+        this._showHint(`All effects removed${this._addHint()}`);
     }
 
     _clickName(count) {
@@ -717,15 +1432,12 @@ export default class BlipExtension extends Extension {
     _gestureHint() {
         const remove = this._clickName(this._settings.get_int('remove-clicks'));
         const configure = this._clickName(this._settings.get_int('configure-clicks'));
-        return `${remove} to remove · ${configure} to move or resize`;
+        return `${remove} to remove · ${configure} to move`;
     }
 
     _addHint() {
-        const accel = this._settings.get_strv('add-shortcut')[0];
-        if (!accel)
-            return '';
-        const label = accel.replace(/<(\w+)>/g, '$1+').replace(/\+(\w)$/, (_match, key) => `+${key.toUpperCase()}`);
-        return ` · ${label} adds another`;
+        const label = accelLabel(this._settings.get_strv('add-shortcut')[0]);
+        return label ? ` · ${label} adds another` : '';
     }
 
     _showHint(text) {
@@ -759,7 +1471,9 @@ export default class BlipExtension extends Extension {
     }
 
     _setLatest(key, value) {
-        const latest = this._blips.at(-1);
+        if (this._syncingMenu)
+            return;
+        const latest = this._latestBlip();
         if (!latest) {
             if (key === 'mode') this._settings.set_string('default-mode', value);
             else if (key === 'tint') this._settings.set_double('default-tint', value);
@@ -780,7 +1494,11 @@ export default class BlipExtension extends Extension {
     }
 
     _blipAt(x, y) {
-        return [...this._blips].reverse().find(({data, actor}) => actor.is_mapped() && x >= data.x && y >= data.y && x < data.x + data.width && y < data.y + data.height);
+        return this._blips.findLast(({data, actor}) => {
+            const reach = data.effect === 'pixel' ? PIXEL_REACH : 0;
+            return actor.is_mapped() && x >= data.x - reach && y >= data.y - reach &&
+                x < data.x + data.width + reach && y < data.y + data.height + reach;
+        });
     }
 
     _updateIndicator() {
@@ -788,7 +1506,8 @@ export default class BlipExtension extends Extension {
         const visibility = this._settings.get_string('tray-visibility');
         this._indicator.visible = visibility === 'always' ||
             (visibility === 'with-blips' && this._blips.some(blip => !blip.isNew));
-        const blip = this._settings.get_string('tray-style') === 'first' ? this._blips[0] : this._blips.at(-1);
+        const blips = this._blips.filter(blip => blip.data.effect === 'blip');
+        const blip = this._settings.get_string('tray-style') === 'first' ? blips[0] : blips.at(-1);
         // Symbolic like other panel icons; it takes the blip's color only for colored blips.
         this._trayIcon.set_style(blip?.data.mode === 'color' ? `color: ${cssColor(blip.data.color)};` : null);
     }

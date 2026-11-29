@@ -1,5 +1,6 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import GLibUnix from 'gi://GLibUnix';
 
 const [fileTemplate, readyPath] = ARGV;
 if (!fileTemplate || !readyPath)
@@ -55,6 +56,6 @@ function stopRecording() {
     return GLib.SOURCE_REMOVE;
 }
 
-GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, 2, stopRecording);
-GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, 15, stopRecording);
+GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, 2, stopRecording);
+GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, 15, stopRecording);
 loop.run();

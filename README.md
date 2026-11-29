@@ -1,38 +1,56 @@
 # Blip
 
-Blip puts a dark, configurable screen overlay wherever you need a part of the desktop to stay out of the way. Each blip catches pointer input and hides the pointer while it is over the covered area. Use glass tint for a dark translucent block, or color mode for a solid colored block.
+Blip is a GNOME Shell extension that puts fake screen damage on your desktop: a dark blip that hides part of the screen, a cracked screen, a burst of paparazzi camera flashes, or a few dead pixels. Each effect can come with a matching sound.
 
-## Use it
+## Effects
 
-- Press **Super+Alt+B** to add a glass blip. It opens in placement mode: press and hold the middle to drag it, drag an edge or corner handle to resize it, and release to drop it. The cursor changes to show what a drag will do. Only **Enter** or the floating **Ready** button above the blip places it; **Escape** discards the new blip.
-- Double-click a blip to remove it. Triple-click to move or resize it again, using the same controls; **Escape** restores its previous position. By default a click only counts when the whole cursor is inside the blip; set **Clicks count when** to partial cover to also count clicks while the cursor only overlaps its edge.
-- The cursor disappears as soon as any part of it touches a blip.
-- A short reminder pops up, like the volume indicator, whenever a blip is added, placed or removed. It lists the click gestures and can be turned off or lengthened in settings.
-- Use **Super+Alt+Backspace** to remove the blip under the pointer, or **Super+Alt+Enter** to configure it.
-- Open the Blip icon in the top bar to add or remove blips and change the latest blip's mode, color, tint or stickiness. **Show top bar icon** in settings can keep it always visible (default), show it only once a blip is placed, or hide it entirely; the shortcut works either way.
-- Open **Advanced settings…** to change shortcuts, click counts, default size and position, tray icon behavior, color, and rounded corners.
+| Effect | Shortcut | Sound |
+| --- | --- | --- |
+| **Blip**: a dark glass or solid color block that hides the pointer while it is over it | **Super+Alt+B** | foam dropping, landing as the blip lands |
+| **Screen crack**: shattered glass spreading from the impact | **Super+Alt+C** | glass shattering, cracks spread with it |
+| **Paparazzi**: camera flashes going off, then again every few seconds | **Super+Alt+P** | a shutter click on every flash |
+| **Dead pixels**: three stuck pixels in random places | **Super+Alt+D** | a soft beep as each one appears |
 
-## Stickiness
+- Blips, cracks and paparazzi open in placement mode: hold the middle to drag, drag an edge or corner to resize, then press **Enter** or **Ready**. **Escape** discards it.
+- Double-click an effect to remove it (a soft poof). Triple-click it to move or resize it again. Dead pixels can be clicked too: a few pixels of slack around each one make them easy to hit.
+- **Super+Alt+Backspace** removes the effect under the pointer, **Super+Alt+Enter** moves it, and **Super+Alt+Delete** removes everything.
+- The top bar menu adds any effect, removes all, changes the latest blip's color and tint, sets stickiness, and turns sounds on or off.
 
-Pick one mode for all blips from the top-bar menu or settings:
+Dead pixels always stay over everything: fullscreen apps and video, the overview, menus and every workspace. The other effects follow **Stickiness**:
 
-- **Ultra stick** (default): over everything on every workspace, including fullscreen apps, the overview, menus and the top bar — like dead pixels.
-- **Light stick**: above windows on every workspace, but below Shell menus and hidden while a fullscreen app is shown.
-- **Surface stick**: on the wallpaper of the workspace where it was placed. Windows, including new ones, cover it, and other workspaces don't show it.
+- **Over everything** (default): like dead pixels.
+- **Above windows**: above windows on every workspace, below Shell menus, hidden behind fullscreen apps.
+- **On the wallpaper**: on the wallpaper of the workspace where it was placed; windows cover it.
 
-New blips always float on top while you place them.
+Placed effects are saved across Shell restarts. Effects stranded by a disconnected display move back onto an available monitor.
 
-The initial shortcut is configurable in Extension Settings. Blips are saved across Shell restarts. Placement choices are centered, copy the most recently created blip, cover the screen, or random. The tray icon can follow the first or latest blip.
+## Sounds
+
+Sounds are on by default; turn them off in the top bar menu or in settings. The Opus files in `sounds/` are synthesized by `tools/make-sounds.py` (Python 3 and ffmpeg with libopus), so they carry no third-party license. Each animation starts at the moment its sound starts playing, so the landing thud, the crack and each shutter click line up with what you see. Playback runs in a small GStreamer helper process (`sound-player.js`) so audio never blocks the Shell; if it is not running, Blip falls back to `pw-play`.
+
+## Settings
+
+Shortcuts come first: click a shortcut and press the new keys. A reset button appears next to changed shortcuts, and **Turn off** disables one. Shortcuts that clash with another Blip shortcut, or that are a plain typing key, are refused with a message. Below that are **Sounds** and **Stickiness**, the blip style (dark glass darkness or solid color, rounded corners), and click gestures. Rarely needed options sit under **Advanced**.
 
 ## Install
 
 ```sh
 ./pack.sh
 gnome-extensions install dist/blip@dixonSolutions.shell-extension.zip
-gnome-extensions enable blip@dixonSolutions
 ```
 
-GNOME Shell 50 is currently supported. On Wayland, use GNOME Tweaks or the Extensions app to manage the extension after installation.
+GNOME Shell 50 and 51 are supported. Log out and back in after installing, then enable Blip in the Extensions app or with `gnome-extensions enable blip@dixonSolutions`. For an existing installation, use `gnome-extensions install --force` with the archive path, and log out and back in to load the updated JavaScript. Building requires `glib-compile-schemas` and `zip`.
+
+## Test in GNOME
+
+```sh
+./tests/run.sh             # Nested GNOME Shell in Mutter Devkit
+./tests/run.sh --headless  # Automated run without a desktop window
+```
+
+The tests build and install the archive into a temporary profile on a private D-Bus session. They use real virtual keyboard and pointer events for every effect shortcut, dragging, resizing, Ready, Enter, Escape, and click gestures, and check that each animation starts with its sound, that dead pixels stay visible and clickable over fullscreen apps and the overview, and that the settings window works. They also check saved data recovery, cursor cleanup, workspace and fullscreen behavior, tray settings, re-enabling, and the packaged GTK preferences. Your desktop's settings and installed extension are left untouched. Logs and screenshots of each effect, the menu and settings go to `artifacts/tests/`; use `BLIP_TEST_ARTIFACT_DIR` to change the destination.
+
+Both modes require GNOME Shell 50 or 51, `gnome-shell-test-tool`, GJS, `dbus-run-session`, `timeout`, and `grep`, plus the build dependencies. Nested mode also requires Mutter Devkit (the `mutter-devkit` package on Fedora) and a working host graphical session. `BLIP_TEST_SHELL_WRAPPER` optionally supplies a wrapper executable to the GNOME test tool.
 
 ## Demo
 
