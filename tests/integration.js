@@ -56,6 +56,12 @@ async function runTests() {
     const move = async (x, y) => {
         pointer.notify_absolute_motion(GLib.get_monotonic_time(), x, y);
         await settle();
+        // Mutter 50's virtual pointer can drop the y of an absolute move; finish the move relatively.
+        const [px, py] = global.get_pointer();
+        if (Math.abs(px - x) > 1 || Math.abs(py - y) > 1) {
+            pointer.notify_relative_motion(GLib.get_monotonic_time(), x - px, y - py);
+            await settle();
+        }
     };
     const button = async down => {
         pointer.notify_button(GLib.get_monotonic_time(), Clutter.BUTTON_PRIMARY,
